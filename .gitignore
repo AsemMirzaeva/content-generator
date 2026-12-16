@@ -6,3 +6,6 @@
 
 # Generated images
 outputs/
+
+# Local session notes
+SESSION_NOTES.md
