@@ -9,3 +9,8 @@ outputs/
 
 # Local session notes
 SESSION_NOTES.md
+
+# Python cache and IDE settings
+__pycache__/
+*.pyc
+.idea/
