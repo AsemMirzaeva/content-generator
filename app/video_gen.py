@@ -1,0 +1,68 @@
+"""Turns a post's photo into a short vertical video.
+
+- Main: Wan 2.2 image-to-video on a free Hugging Face ZeroGPU Space: things in the photo really move
+  (about 3.5 s, made in ~45 s, upscaled here to the post's size).
+- Backup (Space down or GPU quota used up): FFmpeg makes a slow zoom over the photo, so a video always arrives.
+"""
+
+import logging
+import subprocess
+from pathlib import Path
+
+from gradio_client import handle_file
+
+from app.config import Config
+from app.image_gen import _client
+
+log = logging.getLogger(__name__)
+
+SECONDS = 3.5  # default; the Space allows 0.5-5 s, and longer takes more of the free GPU quota
+FPS = 30
+
+
+def size(resolution: str) -> tuple[str, str]:
+    w, h = resolution.split(" ")[0].split("x")
+    return w, h
+
+
+def animate(cfg: Config, image: Path, motion: str, resolution: str, seconds: float = SECONDS) -> tuple[Path, bool]:
+    """Make an MP4 next to the photo. Returns (path, ai) where ai=False means the zoom backup was used."""
+    dest = image.with_suffix(".mp4")
+    try:
+        _animate_hf(cfg, image, motion, resolution, dest, seconds)
+        return dest, True
+    except Exception as exc:
+        log.warning("AI video failed, making a zoom video instead: %r", exc)
+    _zoom(image, resolution, dest, seconds)
+    return dest, False
+
+
+def _animate_hf(cfg: Config, image: Path, motion: str, resolution: str, dest: Path, seconds: float) -> None:
+    prompt = f"{motion}. Smooth, natural motion, stable camera, high quality animation."
+    log.info("Video prompt: %s", prompt)
+    video, _seed = _client(cfg, cfg.video_space).predict(
+        input_image=handle_file(str(image)), prompt=prompt, steps=6, duration_seconds=min(max(seconds, 0.5), 5.0),
+        randomize_seed=True, api_name="/generate_video",
+    )
+    src = video["video"] if isinstance(video, dict) else video
+    w, h = size(resolution)
+    # Upscale to the post's size and re-encode so every phone plays it (H.264, yuv420p, fast start).
+    vf = f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},fps={FPS}"
+    _ffmpeg(["-i", str(src), "-vf", vf], dest)
+
+
+def _zoom(image: Path, resolution: str, dest: Path, seconds: float = SECONDS) -> None:
+    w, h = size(resolution)
+    frames = int(seconds * FPS) + 30  # a bit longer: the zoom has no other motion to look at
+    # Scale up first so the slow zoom doesn't jitter, then zoom 1.0 -> 1.15 toward the center.
+    vf = (f"scale={int(w) * 4}:-2,zoompan=z='1+0.15*on/{frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+          f":d={frames}:s={w}x{h}:fps={FPS}")
+    _ffmpeg(["-loop", "1", "-i", str(image), "-vf", vf, "-frames:v", str(frames)], dest)
+
+
+def _ffmpeg(args: list[str], dest: Path) -> None:
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-y", *args, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20",
+         "-movflags", "+faststart", "-an", str(dest)],
+        check=True,
+    )

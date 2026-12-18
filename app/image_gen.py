@@ -1,7 +1,10 @@
-"""Photos on free Hugging Face ZeroGPU Spaces.
+"""Photos on free Hugging Face ZeroGPU Spaces, with Cloudflare Workers AI as the backup.
 
 - New photos: Z-Image Turbo (text -> image).
 - Edits: FLUX.1 Kontext (previous image + instruction -> same photo with only that change).
+- Backup (when Hugging Face fails, e.g. its free GPU quota is used up): FLUX.1 schnell on Cloudflare,
+  free up to 10,000 "neurons" a day (~100 photos). It can't edit, so an edit becomes a new photo
+  made from the old description plus the change.
 """
 
 import logging
@@ -9,9 +12,13 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
+import base64
+
+import httpx
 from gradio_client import Client, handle_file
 
 from app.config import Config
@@ -44,8 +51,67 @@ def _fit_png(src: Path, dest: Path, size: str) -> None:
     )
 
 
+CLOUDFLARE_URL = "https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+HF_PAUSE_SECONDS = 3600  # after a quota error, go straight to the backup for a while
+_hf_paused_until = 0.0
+
+
+class GenerationError(Exception):
+    pass
+
+
+def _use_hf(cfg: Config) -> bool:
+    return not (cfg.cloudflare_ready and time.monotonic() < _hf_paused_until)
+
+
+def _hf_failed(cfg: Config, exc: Exception) -> None:
+    """Re-raise if there's no backup; otherwise log it (and pause Hugging Face if its quota is gone)."""
+    global _hf_paused_until
+    if not cfg.cloudflare_ready:
+        raise exc
+    text = str(exc).lower()
+    if "quota" in text or "zerogpu" in text:
+        _hf_paused_until = time.monotonic() + HF_PAUSE_SECONDS
+        log.warning("Hugging Face quota used up: using Cloudflare for the next %s min", HF_PAUSE_SECONDS // 60)
+    else:
+        log.warning("Hugging Face failed, using Cloudflare for this photo: %s", exc)
+
+
+def _cloudflare(cfg: Config, prompt: str, resolution: str, name_hint: str) -> Path:
+    """FLUX.1 schnell makes square 1024x1024 JPEGs; it's cropped to the format's size."""
+    size = resolution.split(" ")[0]
+    w, h = (int(x) for x in size.split("x"))
+    if w != h:
+        prompt = prompt.rstrip(". ") + ". The main subject is in the center of the frame."
+    resp = httpx.post(
+        CLOUDFLARE_URL.format(account=cfg.cloudflare_account_id),
+        headers={"Authorization": f"Bearer {cfg.cloudflare_api_token}"},
+        json={"prompt": prompt[:2048], "steps": 8},
+        timeout=120,
+    )
+    if resp.status_code != 200:
+        raise GenerationError(f"Cloudflare HTTP {resp.status_code}: {resp.text[:300]}")
+    data = resp.json()
+    dest = _new_path(cfg, f"{name_hint}_cf", time.time())
+    with tempfile.TemporaryDirectory() as tmp:
+        raw = Path(tmp) / "cf.jpg"
+        raw.write_bytes(base64.b64decode(data["result"]["image"]))
+        _fit_png(raw, dest, size)
+    log.info("Image saved (Cloudflare): %s", dest)
+    return dest
+
+
 def generate(cfg: Config, prompt: str, resolution: str, name_hint: str) -> Path:
     """New photo. Blocking call (run it in a thread). Returns the saved image path."""
+    if _use_hf(cfg):
+        try:
+            return _generate_hf(cfg, prompt, resolution, name_hint)
+        except Exception as exc:
+            _hf_failed(cfg, exc)
+    return _cloudflare(cfg, prompt, resolution, name_hint)
+
+
+def _generate_hf(cfg: Config, prompt: str, resolution: str, name_hint: str) -> Path:
     images, seed, _ = _client(cfg, cfg.image_space).predict(
         prompt=prompt,
         resolution=resolution,
@@ -61,8 +127,22 @@ def generate(cfg: Config, prompt: str, resolution: str, name_hint: str) -> Path:
     return dest
 
 
-def edit(cfg: Config, source: Path, instruction: str, resolution: str, name_hint: str) -> Path:
-    """Change only what the instruction says, keep the rest of the photo. Blocking call."""
+def edit(cfg: Config, source: Path, instruction: str, resolution: str, name_hint: str,
+         description: str = "") -> tuple[Path, bool]:
+    """Change only what the instruction says, keep the rest of the photo. Blocking call.
+
+    Returns (path, remade): remade is True when the backup had to make a new photo instead of editing.
+    """
+    if _use_hf(cfg):
+        try:
+            return _edit_hf(cfg, source, instruction, resolution, name_hint), False
+        except Exception as exc:
+            _hf_failed(cfg, exc)
+    prompt = f"{description[:1700]}\nChange from the previous version: {instruction}" if description else instruction
+    return _cloudflare(cfg, prompt, resolution, f"{name_hint}_edit"), True
+
+
+def _edit_hf(cfg: Config, source: Path, instruction: str, resolution: str, name_hint: str) -> Path:
     result, seed = _client(cfg, cfg.edit_space).predict(
         input_image=handle_file(str(source)),
         prompt=f"{instruction.rstrip('.')}. Keep everything else exactly the same.",

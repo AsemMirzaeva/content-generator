@@ -18,14 +18,25 @@ def _int_set(value: str) -> frozenset[int]:
 class Config:
     telegram_token: str
     hf_token: str | None
+    gemini_api_key: str | None = None  # Google AI Studio; without it the local AI does the talking
+    gemini_model: str = "gemini-3.1-flash-lite"
     redis_url: str = "redis://localhost:6379/0"
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "gemma3:4b"
     image_space: str = "Tongyi-MAI/Z-Image-Turbo"
     edit_space: str = "black-forest-labs/FLUX.1-Kontext-Dev"
+    video_space: str = "zerogpu-aoti/wan2-2-fp8da-aoti-faster"  # photo -> short video (Wan 2.2)
+    # Backup image generator (Cloudflare Workers AI), used when Hugging Face fails. Optional.
+    cloudflare_account_id: str | None = None
+    cloudflare_api_token: str | None = None
     output_dir: Path = PROJECT_DIR / "outputs"
     # Telegram user IDs allowed to use the bot. Empty = anyone who finds the bot.
     allowed_user_ids: frozenset[int] = field(default_factory=frozenset)
+
+
+    @property
+    def cloudflare_ready(self) -> bool:
+        return bool(self.cloudflare_account_id and self.cloudflare_api_token)
 
 
 def load_config() -> Config:
@@ -35,11 +46,16 @@ def load_config() -> Config:
     cfg = Config(
         telegram_token=token,
         hf_token=os.getenv("HF_TOKEN") or None,
+        gemini_api_key=os.getenv("GEMINI_API_KEY") or None,
+        gemini_model=os.getenv("GEMINI_MODEL", Config.gemini_model),
         redis_url=os.getenv("REDIS_URL", Config.redis_url),
         ollama_url=os.getenv("OLLAMA_URL", Config.ollama_url),
         ollama_model=os.getenv("OLLAMA_MODEL", Config.ollama_model),
         image_space=os.getenv("IMAGE_SPACE", Config.image_space),
         edit_space=os.getenv("EDIT_SPACE", Config.edit_space),
+        video_space=os.getenv("VIDEO_SPACE", Config.video_space),
+        cloudflare_account_id=os.getenv("CLOUDFLARE_ACCOUNT_ID") or None,
+        cloudflare_api_token=os.getenv("CLOUDFLARE_API_TOKEN") or None,
         allowed_user_ids=_int_set(os.getenv("ALLOWED_USER_IDS", "")),
     )
     cfg.output_dir.mkdir(exist_ok=True)
