@@ -8,11 +8,11 @@ import asyncio
 import logging
 
 from aiogram import Bot, Dispatcher
-from aiogram.types import BotCommand
+from aiogram.types import MenuButtonCommands
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
-from app import assistant, captions
+from app import assistant, captions, menu
 from app.bot import build_router
 from app.config import load_config
 from app.worker import run_worker
@@ -44,12 +44,10 @@ async def main() -> None:
     dp = Dispatcher()
     dp.include_router(build_router(bot, redis, cfg))
 
-    try:  # the menu next to the message box
-        await bot.set_my_commands([
-            BotCommand(command="new", description="Start a new post"),
-            BotCommand(command="preferences", description="What I remember about your taste"),
-            BotCommand(command="help", description="How it works"),
-        ])
+    try:  # the Menu button next to the message box, in the user's Telegram language
+        for code in menu.COMMANDS:
+            await bot.set_my_commands(menu.commands(code), language_code=code)
+        await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     except Exception as exc:
         logging.warning("Couldn't set the command menu: %s", exc)
 

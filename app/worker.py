@@ -10,9 +10,9 @@ from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarku
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from app import captions, conversation, image_gen, jobs, memory, video_gen
+from app import captions, conversation, image_gen, jobs, memory, menu, video_gen
 from app.config import Config
-from app.presets import PRESETS, Preset
+from app.presets import PRESETS, VIDEO_SIZES, Preset, resolution_of, size_label
 
 log = logging.getLogger(__name__)
 
@@ -39,17 +39,34 @@ async def _send_photo(bot: Bot, chat_id: int, path: Path, label: str) -> None:
     await bot.send_photo(chat_id, FSInputFile(path), caption=label)
 
 
+REMAKE = "remake:"  # + a key of VIDEO_SIZES + ":" + the start of the photo's file name
+
+
+def size_keyboard(language: str | None, image: Path, post: dict) -> InlineKeyboardMarkup:
+    """Under the first frame: ✅ Yes, plus the other sizes (tapping one makes the photo again in that size)."""
+    rows = [[InlineKeyboardButton(text=menu.text(language, "video_ok"),
+                                  callback_data=f"{VIDEO_YES}{image.stem}"[:64])]]
+    if not post.get("image_prompt"):  # the user's own photo can't be made again in another size
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+    current = resolution_of(post)
+    sizes = [InlineKeyboardButton(text=f"{label} · {res.split(' ')[0].replace('x', '×')}" + (" ✓" if res == current else ""),
+                                  callback_data=f"{REMAKE}{key}:{image.stem}"[:64])
+             for key, (label, res) in VIDEO_SIZES.items()]
+    rows += [sizes[:2], sizes[2:]]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 async def _offer_video(bot: Bot, redis: Redis, chat_id: int, image: Path) -> None:
-    """Only for video formats (Reels, Shorts): the photo comes first, then this question with two buttons."""
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="🎬 Yes, make a video", callback_data=f"{VIDEO_YES}{image.stem}"[:64]),
-        InlineKeyboardButton(text="No, thanks", callback_data=VIDEO_NO),
-    ]])
-    await bot.send_message(chat_id, VIDEO_OFFER, reply_markup=keyboard)
-    # If the user types an answer ("yes") instead of tapping, the assistant needs to know what was asked.
-    # Only when no new conversation has started meanwhile.
-    if not await conversation.get_history(redis, chat_id):
-        await conversation.save_history(redis, chat_id, [{"role": "model", "text": VIDEO_OFFER, "action": "chat"}])
+    """Only for video formats (Reels, Shorts, Telegram stories): the photo is the video's first frame.
+    The user confirms it with the button (the video is made straight away), or writes what to change."""
+    language = await conversation.get_language(redis, chat_id)
+    last = await memory.get_last(redis, chat_id) or {}
+    question = menu.text(language, "video_check", size=size_label(resolution_of(last)))
+    if last.get("image_prompt"):
+        question += "\n" + menu.text(language, "sizes_hint")
+    await bot.send_message(chat_id, question, reply_markup=size_keyboard(language, image, last))
+    # If the user types instead of tapping ("yes", or a change), the assistant needs to know what was asked.
+    await conversation.save_history(redis, chat_id, [{"role": "model", "text": question, "action": "chat"}])
 
 
 def motion_prompt(post: dict | None, image: Path) -> str:
@@ -65,10 +82,11 @@ def motion_prompt(post: dict | None, image: Path) -> str:
 async def make_video(bot: Bot, redis: Redis, cfg: Config, job: dict, preset: Preset) -> None:
     chat_id, image = job["chat_id"], Path(job["image_path"])
     await _status(bot, job, f"🎬 {preset.label}: bringing your photo to life (usually about 1 min)…")
-    path, ai = await asyncio.to_thread(video_gen.animate, cfg, image, job["motion"], preset.resolution,
+    resolution = job.get("size") or preset.resolution  # the size the user chose, else the format's
+    path, ai = await asyncio.to_thread(video_gen.animate, cfg, image, job["motion"], resolution,
                                        job.get("seconds", video_gen.SECONDS))
     note = "" if ai else " · simple zoom (the AI video generator is busy, try again later for real motion)"
-    w, h = video_gen.size(preset.resolution)
+    w, h = video_gen.size(resolution)
     await bot.send_video(chat_id, FSInputFile(path), caption=f"{preset.label} · video{note}",
                          width=int(w), height=int(h), supports_streaming=True)
     await _status(bot, job, f"✅ {preset.label}: your video is ready. Tell me what to change, or a new idea.")
@@ -93,17 +111,22 @@ async def new_post(bot: Bot, redis: Redis, cfg: Config, job: dict, preset: Prese
     log.info("Image prompt: %s", image_prompt)
 
     await _status(bot, job, f"🎨 {preset.label}: generating the image (usually 20–60 s)…")
-    path = await asyncio.to_thread(image_gen.generate, cfg, image_prompt, preset.resolution, preset.key)
+    resolution = job.get("resolution") or preset.resolution  # a video size the user chose, else the format's
+    path = await asyncio.to_thread(image_gen.generate, cfg, image_prompt, resolution, preset.key)
 
-    await _send_photo(bot, chat_id, path, f"{preset.label} · {preset.size}")
+    await _send_photo(bot, chat_id, path, f"{preset.label} · {size_label(resolution)}")
     caption = plan.caption_text() if plan else ""
-    await bot.send_message(chat_id, caption or "The caption couldn't be written: the AI isn't available.")
-    await _status(bot, job, f"✅ {preset.label}: done. Tell me what to change, and I'll edit this version.")
-
     await memory.save_last(redis, chat_id, {
-        "idea": job["idea"], "brief": job.get("brief", []), "preset": preset.key, "image_prompt": image_prompt,
-        "caption": caption, "image_path": str(path), "video_prompt": (job.get("plan") or {}).get("video_prompt", ""),
+        "id": path.stem, "idea": job["idea"], "brief": job.get("brief", []), "preset": preset.key,
+        "image_prompt": image_prompt, "caption": caption, "image_path": str(path),
+        "video_prompt": (job.get("plan") or {}).get("video_prompt", ""),
+        "resolution": resolution,
     })
+    # The caption carries the keyboard, so the History button shows up after the first post.
+    language = await conversation.get_language(redis, chat_id)
+    await bot.send_message(chat_id, caption or "The caption couldn't be written: the AI isn't available.",
+                           reply_markup=menu.keyboard(language, has_history=True))
+    await _status(bot, job, f"✅ {preset.label}: done. Tell me what to change, and I'll edit this version.")
     if preset.video:
         await _offer_video(bot, redis, chat_id, path)
 
@@ -118,11 +141,11 @@ async def edit_post(bot: Bot, redis: Redis, cfg: Config, job: dict, preset: Pres
         if not base.get("image_path") or not image_path.exists():
             raise EditImpossible
         await _status(bot, job, f"🎨 {preset.label}: editing your photo ({change}). Usually 30–90 s…")
-        image_path, remade = await asyncio.to_thread(image_gen.edit, cfg, image_path, change, preset.resolution,
+        image_path, remade = await asyncio.to_thread(image_gen.edit, cfg, image_path, change, resolution_of(base),
                                                      preset.key, base.get("image_prompt", ""))
         note = ("remade with your change (the backup generator can't edit, so the rest may differ)"
                 if remade else "edited")
-        await _send_photo(bot, chat_id, image_path, f"{preset.label} · {preset.size} · {note}")
+        await _send_photo(bot, chat_id, image_path, f"{preset.label} · {size_label(resolution_of(base))} · {note}")
 
     if target in ("caption", "both") and (caption or job.get("new_caption")):
         if job.get("new_caption"):  # the assistant already rewrote it

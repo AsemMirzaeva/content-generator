@@ -2,7 +2,9 @@
 only then is a post (or an edit) queued for the worker.
 """
 
+import asyncio
 import logging
+import time
 from pathlib import Path
 
 from aiogram import Bot, F, Router
@@ -13,22 +15,65 @@ from aiogram.utils.chat_action import ChatActionSender
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from redis.asyncio import Redis
 
-from app import assistant, conversation, jobs, memory
+from app import assistant, conversation, image_gen, jobs, memory, menu
 from app.config import Config
-from app.presets import PRESETS
-from app.worker import VIDEO_NO, VIDEO_OFFER, VIDEO_YES, motion_prompt
+from app.presets import (CHOICES, PLATFORM_BUTTONS, PRESETS, VIDEO_SIZES, nearest_shape, resolution_of,
+                         size_label)
+from app.worker import REMAKE, VIDEO_NO, VIDEO_OFFER, VIDEO_YES, _offer_video, motion_prompt, size_keyboard
 
 log = logging.getLogger(__name__)
 
-WELCOME = (
-    "Hi! 👋 I make social media posts: an AI photo and a ready caption with hashtags, "
-    "for Instagram, YouTube or Telegram.\n\n"
-    "Tell me what you'd like to post, in any language. I'll ask a few questions to get it right, "
-    "show you the plan, and create it once you say yes.\n\n"
-    "Afterwards, just write what to change («make the cup red», «shorter caption»), "
-    "or ask for «full quality» to get the original file.\n\n"
-    "/new starts over · /preferences shows your saved preferences («use my preferences» applies them)"
+WELCOME_LINE = "👋 Welcome to AI Content Creator!"
+GREETING = (
+    "Choose your language · Выберите язык · Tilni tanlang\n"
+    "Not listed? Type it · Нет в списке? Напишите · Yo'qmi? Yozing"
 )
+LANG = "lang:"
+LANGUAGES = {  # callback code -> (button, language name for the assistant)
+    "ru": ("🇷🇺 Русский", "Russian"),
+    "en": ("🇬🇧 English", "English"),
+    "uz": ("🇺🇿 O'zbekcha", "Uzbek"),
+}
+WELCOME = {
+    "English": (
+        "Great! 👋 I make social media posts: an AI photo and a ready caption with hashtags, "
+        "for Instagram, YouTube or Telegram.\n\n"
+        "Tell me what you'd like to post. I'll ask a few questions to get it right, "
+        "show you the plan, and create it once you say yes.\n\n"
+        "Afterwards, just write what to change («make the cup red», «shorter caption»), "
+        "or ask for «full quality» to get the original file.\n\n"
+        "Use the buttons below (or Menu) for a new post, your history or the language."
+    ),
+    "Russian": (
+        "Отлично! 👋 Я делаю посты для соцсетей: AI-фото и готовую подпись с хэштегами "
+        "для Instagram, YouTube или Telegram.\n\n"
+        "Напишите, какой пост вы хотите. Я задам пару вопросов, покажу план "
+        "и создам пост, когда вы подтвердите.\n\n"
+        "Потом просто напишите, что изменить («сделай чашку красной», «подпись короче»), "
+        "или попросите «полное качество», чтобы получить исходный файл.\n\n"
+        "Кнопки внизу (или «Меню»): новый пост, история или язык."
+    ),
+    "Uzbek": (
+        "Ajoyib! 👋 Men ijtimoiy tarmoqlar uchun post tayyorlayman: Instagram, YouTube yoki Telegram uchun "
+        "AI rasm va heshteglar bilan tayyor matn.\n\n"
+        "Qanday post kerakligini yozing. Men bir nechta savol beraman, rejani ko'rsataman "
+        "va siz tasdiqlaganingizdan keyin postni yarataman.\n\n"
+        "Keyin nimani o'zgartirish kerakligini yozing («finjonni qizil qil», «matnni qisqartir») "
+        "yoki asl faylni olish uchun «to'liq sifat» deb yozing.\n\n"
+        "Pastdagi tugmalar (yoki «Menyu»): yangi post, tarix yoki til."
+    ),
+}
+MAX_LANGUAGE_NAME = 40
+HISTORY = "hist:"  # + the post's id
+PLATFORM = "np:"  # + platform code; then "np:<platform>:photo" or ":video"
+WIZ = "wiz:"  # + the option's number, or "create" / "change"
+UPLOAD = "up:"  # + platform code; then "up:<platform>:edit" / ":video" / ":caption"
+UPLOAD_ACTIONS = ("edit", "video", "caption")
+VIDEO_LEN = "vlen:"  # + "3" or "5" (seconds)
+NEW_SIZE = "nsize:"  # + platform code + ":" + a key of VIDEO_SIZES (New post -> Video -> size)
+VIDEO_GO = "vgo"
+IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}  # images accepted as files
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # bots can't download bigger files from Telegram
 OPTION = "opt:"
 FORGET_PREFS = "prefs:forget"
 DEFAULT_PRESET = "ig_post"  # if the assistant somehow creates without a format
@@ -40,6 +85,14 @@ def _options_keyboard(options: list[str]) -> InlineKeyboardMarkup | None:
     kb = InlineKeyboardBuilder()
     for i, option in enumerate(options):
         kb.row(InlineKeyboardButton(text=option, callback_data=f"{OPTION}{i}"))
+    return kb.as_markup()
+
+
+def _languages_keyboard() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for code, (button, _) in LANGUAGES.items():
+        kb.button(text=button, callback_data=f"{LANG}{code}")
+    kb.adjust(3)
     return kb.as_markup()
 
 
@@ -63,12 +116,14 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
     async def queue_post(chat_id: int, turn: dict, history: list[dict[str, str]], brief: list[dict]) -> str:
         preset = PRESETS.get(turn["format"]) or PRESETS[DEFAULT_PRESET]
         status = await bot.send_message(chat_id, f"⏳ {preset.label}: in the queue…")
+        size = await conversation.get_size(redis, chat_id) if preset.video else None
         position = await jobs.enqueue(redis, {
             "chat_id": chat_id,
             "status_message_id": status.message_id,
             "idea": _idea(history),
             "brief": brief,
             "preset": preset.key,
+            "resolution": size,  # the video size chosen with the buttons (None: the format's)
             # Without a caption (the small local AI sometimes skips it) the worker writes the whole plan itself.
             "plan": ({"image_prompt": turn["image_prompt"], "caption": turn["caption"], "hashtags": turn["hashtags"],
                       "video_prompt": turn["video_prompt"]}
@@ -104,6 +159,7 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
     async def queue_video(chat_id: int, last: dict, turn: dict) -> str:
         image = Path(last["image_path"])
         preset = PRESETS.get(last["preset"]) or PRESETS[DEFAULT_PRESET]
+        size = resolution_of(last)  # the photo was made in the chosen size, so the video has it too
         status = await bot.send_message(chat_id, f"⏳ {preset.label}: video in the queue…")
         position = await jobs.enqueue(redis, {
             "chat_id": chat_id,
@@ -113,6 +169,7 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
             "image_path": str(image),
             "motion": turn["video_prompt"] or motion_prompt(last, image),
             "seconds": turn["video_seconds"],
+            "size": size,
         })
         if position > 1:
             await status.edit_text(f"⏳ {preset.label}: video in the queue (position {position})…")
@@ -125,9 +182,12 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         history.append({"role": "user", "text": text})
         last = await memory.get_last(redis, chat_id)
         prefs = await conversation.get_prefs(redis, chat_id)
+        language = await conversation.get_language(redis, chat_id)
+        posts = await memory.get_posts(redis, chat_id)
+        chosen = await conversation.get_brief(redis, chat_id)
         async with ChatActionSender.typing(bot=bot, chat_id=chat_id):
             try:
-                turn = await assistant.respond(cfg, history, last, prefs)
+                turn = await assistant.respond(cfg, history, last, prefs, language, posts, chosen)
             except Exception as exc:
                 log.exception("No AI answered: %s", exc)
                 await reply_to.reply("⚠️ I can't think right now (no connection to the AI). Please try again in a minute.")
@@ -177,14 +237,388 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
             history = []
         await conversation.save_history(redis, chat_id, history)
 
+    async def welcome(chat_id: int, language: str, reply_to: Message) -> None:
+        """After the language is set: the fixed welcome for the three listed languages; for any other
+        language the assistant greets the user, since it can write in it. Either way the keyboard
+        (New post, Language, and History if they have posts) comes with it and stays."""
+        keyboard = menu.keyboard(language, has_history=bool(await memory.get_posts(redis, chat_id)))
+        if language in WELCOME:
+            await bot.send_message(chat_id, WELCOME[language], reply_markup=keyboard)
+        else:
+            await bot.send_message(chat_id, menu.text(language, "language_set", language=language),
+                                   reply_markup=keyboard)
+            await handle(chat_id, "👋", reply_to)
+
+    async def show_history(message: Message) -> None:
+        chat_id = message.chat.id
+        language = await conversation.get_language(redis, chat_id)
+        posts = await memory.get_posts(redis, chat_id)
+        if not posts:
+            await message.answer(menu.text(language, "history_empty"))
+            return
+        lines, kb = [], InlineKeyboardBuilder()
+        for i, p in enumerate(posts, 1):
+            preset = PRESETS.get(p.get("preset", ""))
+            when = time.strftime("%d.%m", time.localtime(p["created"])) if p.get("created") else ""
+            about = next((b["value"] for b in p.get("brief", []) if b["key"] == "subject"), "") \
+                or (p.get("caption") or p.get("idea") or "").strip().split("\n")[0]
+            lines.append(f"{i}. {when} · {preset.label if preset else ''} · {about[:60]}")
+            kb.button(text=str(i), callback_data=f"{HISTORY}{p['id']}")
+        kb.adjust(5)
+        await message.answer(menu.text(language, "history_title") + "\n\n" + "\n".join(lines),
+                             reply_markup=kb.as_markup())
+
     @router.message(CommandStart())
-    @router.message(Command("help", "new"))
+    @router.message(Command("language", "lang"))
     async def start(message: Message) -> None:
         if not allowed(message.from_user and message.from_user.id):
             await message.answer(f"Sorry, this bot is private. Your ID: {message.from_user.id}")
             return
         await conversation.reset(redis, message.chat.id)
-        await message.answer(WELCOME)
+        await conversation.wait_for_language(redis, message.chat.id)
+        # The welcome line replaces any old two-row keyboard with the compact one-row keyboard.
+        language = await conversation.get_language(redis, message.chat.id)
+        has_history = bool(await memory.get_posts(redis, message.chat.id))
+        await message.answer(WELCOME_LINE, reply_markup=menu.keyboard(language, has_history))
+        await message.answer(GREETING, reply_markup=_languages_keyboard())
+
+    @router.message(Command("new"))
+    async def new(message: Message) -> None:
+        """New post: forget the current talk and ask straight away what they want to post."""
+        if not allowed(message.from_user and message.from_user.id):
+            await message.answer(f"Sorry, this bot is private. Your ID: {message.from_user.id}")
+            return
+        chat_id = message.chat.id
+        await conversation.reset(redis, chat_id)
+        language = await conversation.get_language(redis, chat_id)
+        if not language:  # never chose one: ask first
+            await start(message)
+            return
+        kb = InlineKeyboardBuilder()
+        for code, button in PLATFORM_BUTTONS.items():
+            kb.button(text=button, callback_data=f"{PLATFORM}{code}")
+        kb.adjust(3)
+        await message.answer(menu.text(language, "ask_platform"), reply_markup=kb.as_markup())
+
+    @router.message(Command("history"))
+    async def history_command(message: Message) -> None:
+        if not allowed(message.from_user and message.from_user.id):
+            await message.answer(f"Sorry, this bot is private. Your ID: {message.from_user.id}")
+            return
+        await show_history(message)
+
+    @router.message(Command("help"))
+    async def help_(message: Message) -> None:
+        """How the bot works, in the chosen language."""
+        if not allowed(message.from_user and message.from_user.id):
+            await message.answer(f"Sorry, this bot is private. Your ID: {message.from_user.id}")
+            return
+        language = await conversation.get_language(redis, message.chat.id)
+        if not language:
+            await start(message)
+            return
+        await welcome(message.chat.id, language, message)
+
+    @router.callback_query(F.data.startswith(LANG))
+    async def language_chosen(callback: CallbackQuery) -> None:
+        if not allowed(callback.from_user.id):
+            await callback.answer("This bot is private.", show_alert=True)
+            return
+        code = callback.data.removeprefix(LANG)
+        if code not in LANGUAGES:
+            await callback.answer()
+            return
+        button, language = LANGUAGES[code]
+        await callback.answer()
+        await conversation.set_language(redis, callback.message.chat.id, language)
+        try:  # show the choice, remove the buttons
+            await callback.message.edit_text(f"{callback.message.text}\n\n👉 {button}")
+        except TelegramBadRequest:
+            pass
+        await welcome(callback.message.chat.id, language, callback.message)
+
+    @router.callback_query(F.data.startswith(PLATFORM))
+    async def new_post_choice(callback: CallbackQuery) -> None:
+        """New post, step 1: platform -> ask photo or video. Step 2: photo/video -> the format is set
+        and the assistant asks about the content."""
+        if not allowed(callback.from_user.id):
+            await callback.answer("This bot is private.", show_alert=True)
+            return
+        msg, chat_id = callback.message, callback.message.chat.id
+        parts = callback.data.removeprefix(PLATFORM).split(":")
+        if parts[0] not in CHOICES:
+            await callback.answer()
+            return
+        await callback.answer()
+        language = await conversation.get_language(redis, chat_id)
+        platform = PLATFORM_BUTTONS[parts[0]]
+
+        if len(parts) == 1:  # platform chosen: ask photo or video
+            kb = InlineKeyboardBuilder()
+            kb.button(text=menu.text(language, "photo"), callback_data=f"{PLATFORM}{parts[0]}:photo")
+            kb.button(text=menu.text(language, "video"), callback_data=f"{PLATFORM}{parts[0]}:video")
+            kb.adjust(2)
+            await msg.edit_text(f"{msg.text}\n👉 {platform}\n\n{menu.text(language, 'ask_type')}",
+                                reply_markup=kb.as_markup())
+            return
+
+        video = parts[1] == "video"
+        preset = PRESETS[CHOICES[parts[0]][1 if video else 0]]
+        if video:  # a video: ask its size first, so the photo (the first frame) is made in that size
+            usual = preset.resolution
+            kb = InlineKeyboardBuilder()
+            for key, (label, resolution) in VIDEO_SIZES.items():
+                star = " ⭐" if resolution == usual else ""
+                kb.button(text=f"{label} · {resolution.split(' ')[0].replace('x', '×')}{star}",
+                          callback_data=f"{NEW_SIZE}{parts[0]}:{key}")
+            kb.adjust(2)
+            await msg.edit_text(f"{msg.text}\n👉 {menu.text(language, 'video')}\n\n"
+                                f"{menu.text(language, 'video_size', platform=preset.label)}",
+                                reply_markup=kb.as_markup())
+            return
+        try:  # show both choices, remove the buttons
+            await msg.edit_text(f"{msg.text}\n👉 {menu.text(language, 'photo')}")
+        except TelegramBadRequest:
+            pass
+        await start_questions(chat_id, language, parts[0], video=False)
+
+    @router.callback_query(F.data.startswith(NEW_SIZE))
+    async def new_post_size(callback: CallbackQuery) -> None:
+        """New post, video: the size is chosen; then the topic, style and mood questions."""
+        if not allowed(callback.from_user.id):
+            await callback.answer("This bot is private.", show_alert=True)
+            return
+        msg, chat_id = callback.message, callback.message.chat.id
+        platform_code, _, key = callback.data.removeprefix(NEW_SIZE).partition(":")
+        if platform_code not in CHOICES or key not in VIDEO_SIZES:
+            await callback.answer()
+            return
+        await callback.answer()
+        language = await conversation.get_language(redis, chat_id)
+        label, resolution = VIDEO_SIZES[key]
+        try:
+            await msg.edit_text(f"{msg.text}\n👉 {label} · {resolution.split(' ')[0].replace('x', '×')}")
+        except TelegramBadRequest:
+            pass
+        await start_questions(chat_id, language, platform_code, video=True, resolution=resolution)
+
+    async def start_questions(chat_id: int, language: str | None, platform_code: str, video: bool,
+                              resolution: str | None = None) -> None:
+        """The format (and video size) are set: start the topic, style and mood buttons."""
+        platform = PLATFORM_BUTTONS[platform_code]
+        preset = PRESETS[CHOICES[platform_code][1 if video else 0]]
+        await conversation.reset(redis, chat_id)
+        await conversation.set_size(redis, chat_id, resolution)
+        brief = [{"key": "format", "label": menu.text(language, "format"), "value": preset.label}]
+        if resolution:
+            brief.append({"key": "size", "label": "📐", "value": size_label(resolution)})
+        await conversation.save_brief(redis, chat_id, brief)
+        await conversation.save_history(redis, chat_id, [
+            {"role": "user", "text": f"I chose {platform.split(' ', 1)[1]}, "
+                                     f"{'a video (the photo first, then it comes to life)' if video else 'a photo'}."}])
+        # The next questions are always the same, so they're asked with buttons, without the AI.
+        await ask_step(chat_id, language, {"step": 0, "video": video})
+
+    async def ask_step(chat_id: int, language: str | None, state: dict) -> None:
+        """Ask the wizard's current question (topic, style, mood), or the final "Create?"."""
+        texts = menu.wizard(language)
+        brief = await conversation.get_brief(redis, chat_id)
+        kb = InlineKeyboardBuilder()
+        if state["step"] < len(menu.WIZARD_STEPS):
+            _, question, options = texts[menu.WIZARD_STEPS[state["step"]]]
+            if state["step"] == 0 and state.get("video"):
+                question = f"{question}\n{texts['video_note']}"
+            for i, option in enumerate(options):
+                kb.button(text=option, callback_data=f"{WIZ}{i}")
+            kb.adjust(2)
+        else:
+            # Anything typed now is an addition, handled by the AI; or they just create it.
+            question = texts["confirm"]
+            kb.button(text=texts["create"], callback_data=f"{WIZ}create")
+        sent = await bot.send_message(chat_id, question + _card(brief), reply_markup=kb.as_markup())
+        await conversation.save_wizard(redis, chat_id, {**state, "message_id": sent.message_id})
+        history = await conversation.get_history(redis, chat_id)
+        history.append({"role": "model", "text": question, "action": "chat"})
+        await conversation.save_history(redis, chat_id, history)
+
+    @router.callback_query(F.data.startswith(WIZ))
+    async def wizard_choice(callback: CallbackQuery) -> None:
+        if not allowed(callback.from_user.id):
+            await callback.answer("This bot is private.", show_alert=True)
+            return
+        msg, chat_id = callback.message, callback.message.chat.id
+        state = await conversation.get_wizard(redis, chat_id)
+        if not state or state.get("message_id") != msg.message_id:
+            await callback.answer("This choice is outdated. Just type your answer.", show_alert=True)
+            return
+        await callback.answer()
+        language = await conversation.get_language(redis, chat_id)
+        texts = menu.wizard(language)
+        picked = callback.data.removeprefix(WIZ)
+
+        if picked in ("create", "change"):
+            choice = texts[picked]
+            try:
+                await msg.edit_text(f"{msg.text}\n\n👉 {choice}")
+            except TelegramBadRequest:
+                pass
+            await conversation.clear_wizard(redis, chat_id)
+            if picked == "create":  # the AI writes the image prompt and caption from the choices, and creates
+                await handle(chat_id, choice, msg)
+            else:  # the user types what to change; the AI takes it from there
+                await bot.send_message(chat_id, texts["write_change"])
+                history = await conversation.get_history(redis, chat_id)
+                history += [{"role": "user", "text": choice},
+                            {"role": "model", "text": texts["write_change"], "action": "chat"}]
+                await conversation.save_history(redis, chat_id, history)
+            return
+
+        step = menu.WIZARD_STEPS[state["step"]]
+        label, _, options = texts[step]
+        i = int(picked)
+        if i >= len(options):
+            return
+        choice = options[i]
+        try:  # show what was chosen, remove the buttons
+            await msg.edit_text(f"{msg.text}\n\n👉 {choice}")
+        except TelegramBadRequest:
+            pass
+        brief = [b for b in await conversation.get_brief(redis, chat_id) if b["key"] != step]
+        brief.append({"key": step, "label": label, "value": choice.split(" ", 1)[1]})
+        await conversation.save_brief(redis, chat_id, [next(b for b in brief if b["key"] == k)
+                                                       for k in assistant.BRIEF_KEYS if any(b["key"] == k for b in brief)])
+        history = await conversation.get_history(redis, chat_id)
+        history.append({"role": "user", "text": choice})
+        await conversation.save_history(redis, chat_id, history)
+        await ask_step(chat_id, language, {"step": state["step"] + 1, "video": state.get("video")})
+
+    @router.message(F.photo | F.document)
+    async def photo_uploaded(message: Message) -> None:
+        """The user sent their own photo (or an image as a file): ask where it will go, then what to do with
+        it. Any other file is refused politely."""
+        if not allowed(message.from_user and message.from_user.id):
+            await message.answer(f"Sorry, this bot is private. Your ID: {message.from_user.id}")
+            return
+        chat_id = message.chat.id
+        if message.photo:
+            photo, suffix = message.photo[-1], ".jpg"  # the largest size Telegram has
+        else:
+            doc = message.document
+            suffix = IMAGE_TYPES.get(doc.mime_type or "")
+            if not suffix or (doc.file_size or 0) > MAX_UPLOAD_BYTES:
+                await refuse(message)
+                return
+            photo = doc
+        raw = cfg.output_dir / f"upload_{chat_id}_{photo.file_unique_id}{suffix}"
+        await bot.download(photo, destination=raw)
+        await conversation.clear_wizard(redis, chat_id)
+        language = await conversation.get_language(redis, chat_id)
+        kb = InlineKeyboardBuilder()
+        for code, button in PLATFORM_BUTTONS.items():
+            kb.button(text=button, callback_data=f"{UPLOAD}{code}")
+        kb.adjust(3)
+        sent = await message.reply(menu.text(language, "ask_platform"), reply_markup=kb.as_markup())
+        await conversation.save_upload(redis, chat_id, {"raw": str(raw), "message_id": sent.message_id})
+        log.info("Chat %s sent a photo: %s", chat_id, raw.name)
+
+    @router.callback_query(F.data.startswith(UPLOAD))
+    async def upload_choice(callback: CallbackQuery) -> None:
+        """Uploaded photo, step 1: platform -> ask what to do. Step 2: edit, video or caption."""
+        if not allowed(callback.from_user.id):
+            await callback.answer("This bot is private.", show_alert=True)
+            return
+        msg, chat_id = callback.message, callback.message.chat.id
+        parts = callback.data.removeprefix(UPLOAD).split(":")
+        upload = await conversation.get_upload(redis, chat_id)
+        language = await conversation.get_language(redis, chat_id)
+        if parts[0] not in CHOICES or not upload or upload.get("message_id") != msg.message_id \
+                or not Path(upload["raw"]).exists():
+            await callback.answer(menu.text(language, "photo_gone"), show_alert=True)
+            return
+        await callback.answer()
+        platform = PLATFORM_BUTTONS[parts[0]]
+
+        if len(parts) == 1:  # platform chosen: ask what to do with the photo
+            kb = InlineKeyboardBuilder()
+            for action in UPLOAD_ACTIONS:
+                kb.button(text=menu.text(language, f"act_{action}"), callback_data=f"{UPLOAD}{parts[0]}:{action}")
+            kb.adjust(1)
+            await msg.edit_text(f"{msg.text}\n👉 {platform}\n\n{menu.text(language, 'ask_action')}",
+                                reply_markup=kb.as_markup())
+            return
+
+        action = parts[1]
+        if action not in UPLOAD_ACTIONS:
+            return
+        try:  # show both choices, remove the buttons
+            await msg.edit_text(f"{msg.text}\n👉 {menu.text(language, f'act_{action}')}")
+        except TelegramBadRequest:
+            pass
+        video = action == "video"
+        preset = PRESETS[CHOICES[parts[0]][1 if video else 0]]
+        # The photo keeps its own shape (the nearest size the generators support, so at most a sliver is cut);
+        # it becomes the "last post", so edits and videos work as usual.
+        raw = Path(upload["raw"])
+        resolution = nearest_shape(*await asyncio.to_thread(image_gen.image_size, raw))
+        path = await asyncio.to_thread(image_gen.prepare_upload, cfg, raw, resolution, preset.key)
+        post = {"id": path.stem, "idea": "the user's own photo", "preset": preset.key, "image_prompt": "",
+                "caption": "", "image_path": str(path), "uploaded": True, "resolution": resolution,
+                "brief": [{"key": "format", "label": menu.text(language, "format"), "value": preset.label}]}
+        await conversation.reset(redis, chat_id)
+
+        if action == "caption":
+            status = await bot.send_message(chat_id, menu.text(language, "writing_caption"))
+            try:
+                async with ChatActionSender.typing(bot=bot, chat_id=chat_id):
+                    written = await assistant.caption_for_photo(cfg, path, preset.label, language or "English")
+            except Exception as exc:
+                log.warning("Couldn't caption the uploaded photo: %r", exc)
+                await status.edit_text(menu.text(language, "no_caption"))
+                await memory.save_last(redis, chat_id, post)
+                return
+            post.update(image_prompt=written["description"], caption=written["caption"])
+            await memory.save_last(redis, chat_id, post)
+            try:
+                await status.delete()
+            except TelegramBadRequest:
+                pass
+            await bot.send_message(chat_id, written["caption"], reply_markup=menu.keyboard(language, True))
+            return
+
+        await memory.save_last(redis, chat_id, post)
+        if action == "edit":  # the user types the change; the assistant turns it into an edit job
+            question = menu.text(language, "write_edit")
+            await bot.send_message(chat_id, question)
+            await conversation.save_history(redis, chat_id, [{"role": "model", "text": question, "action": "chat"}])
+        else:  # video: show the photo in the video's size as the first frame, and ask to confirm it
+            await bot.send_photo(chat_id, FSInputFile(path), caption=f"{preset.label} · {size_label(resolution)}")
+            await _offer_video(bot, redis, chat_id, path)
+
+    @router.callback_query(F.data.startswith(HISTORY))
+    async def history_open(callback: CallbackQuery) -> None:
+        """Open an earlier post again: send it back and make it the last post, so it can be edited."""
+        if not allowed(callback.from_user.id):
+            await callback.answer("This bot is private.", show_alert=True)
+            return
+        chat_id = callback.message.chat.id
+        wanted = callback.data.removeprefix(HISTORY)
+        post = next((p for p in await memory.get_posts(redis, chat_id) if p["id"] == wanted), None)
+        await callback.answer()
+        if not post:
+            return
+        language = await conversation.get_language(redis, chat_id)
+        preset = PRESETS.get(post.get("preset", ""))
+        label = f"{preset.label} · {size_label(resolution_of(post))}" if preset else ""
+        image = Path(post.get("image_path", ""))
+        if post.get("image_path") and image.exists():
+            await bot.send_photo(chat_id, FSInputFile(image), caption=label)
+        else:
+            await bot.send_message(chat_id, f"{label} {menu.text(language, 'file_gone')}")
+        if post.get("caption"):
+            await bot.send_message(chat_id, post["caption"])
+        await memory.save_last(redis, chat_id, post)
+        await conversation.reset(redis, chat_id)  # the talk now continues about this post
+        await bot.send_message(chat_id, menu.text(language, "reopened"))
 
     @router.message(Command("preferences", "prefs"))
     async def preferences(message: Message) -> None:
@@ -210,6 +644,26 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         if not allowed(message.from_user and message.from_user.id):
             await message.answer(f"Sorry, this bot is private. Your ID: {message.from_user.id}")
             return
+        pressed = menu.button_pressed(message.text)
+        if pressed == "new":
+            await new(message)
+            return
+        if pressed == "language":
+            await start(message)
+            return
+        if pressed == "history":
+            await show_history(message)
+            return
+        if await conversation.is_waiting_for_language(redis, message.chat.id):
+            # After /start, a typed message is the name of their language (one that has no button).
+            language = message.text.strip()[:MAX_LANGUAGE_NAME]
+            await conversation.set_language(redis, message.chat.id, language)
+            log.info("Chat %s chose the language %r", message.chat.id, language)
+            await welcome(message.chat.id, language, message)
+            return
+        # Typing takes over from the button questions: the AI answers, and old buttons stop working.
+        await conversation.clear_wizard(redis, message.chat.id)
+        await conversation.clear_video_choice(redis, message.chat.id)
         await handle(message.chat.id, message.text, message)
 
     @router.callback_query(F.data.startswith(VIDEO_YES))
@@ -225,15 +679,127 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
                                   show_alert=True)
             return
         await callback.answer()
-        choice = "🎬 Yes, make a video"
-        try:  # one tap: remove the buttons
-            await msg.edit_text(f"{msg.text}\n\n👉 {choice}")
+        chat_id = msg.chat.id
+        language = await conversation.get_language(redis, chat_id)
+        try:  # one tap: remove the button
+            await msg.edit_text(f"{msg.text}\n\n👉 {menu.text(language, 'video_ok')}")
         except TelegramBadRequest:
             pass
-        # The video talk starts here (like a new post): the assistant asks how it should move, then confirms.
-        await conversation.save_history(redis, msg.chat.id, [{"role": "model", "text": VIDEO_OFFER, "action": "chat"}])
-        await conversation.save_brief(redis, msg.chat.id, [])
-        await handle(msg.chat.id, choice, msg)
+        # The first frame is confirmed. Next: the length (with a warning), then "anything to add?".
+        question = menu.text(language, "video_length")
+        kb = InlineKeyboardBuilder()
+        kb.button(text=menu.text(language, "len_3"), callback_data=f"{VIDEO_LEN}3")
+        kb.button(text=menu.text(language, "len_5"), callback_data=f"{VIDEO_LEN}5")
+        kb.adjust(2)
+        sent = await bot.send_message(chat_id, question, reply_markup=kb.as_markup())
+        await conversation.save_video_choice(redis, chat_id, {"stem": Path(last["image_path"]).stem,
+                                                              "message_id": sent.message_id})
+        history = await conversation.get_history(redis, chat_id)
+        history += [{"role": "user", "text": menu.text(language, "video_ok")},
+                    {"role": "model", "text": question, "action": "chat"}]
+        await conversation.save_history(redis, chat_id, history)
+
+    @router.callback_query(F.data.startswith(REMAKE))
+    async def remake_in_size(callback: CallbackQuery) -> None:
+        """A size button under the first frame: make the photo again in that size (nothing is cut off)."""
+        if not allowed(callback.from_user.id):
+            await callback.answer("This bot is private.", show_alert=True)
+            return
+        msg, chat_id = callback.message, callback.message.chat.id
+        key, _, stem = callback.data.removeprefix(REMAKE).partition(":")
+        last = await memory.get_last(redis, chat_id)
+        if key not in VIDEO_SIZES or not last or not Path(last.get("image_path", "")).stem.startswith(stem):
+            await callback.answer("This button is for an older photo.", show_alert=True)
+            return
+        label, resolution = VIDEO_SIZES[key]
+        if resolution == resolution_of(last):
+            await callback.answer(f"The photo is already {size_label(resolution)}.", show_alert=True)
+            return
+        if not last.get("image_prompt"):  # the user's own photo: there's no description to make it again from
+            language = await conversation.get_language(redis, chat_id)
+            await callback.answer(menu.text(language, "own_photo_size"), show_alert=True)
+            return
+        await callback.answer()
+        language = await conversation.get_language(redis, chat_id)
+        try:
+            await msg.edit_text(f"{msg.text}\n\n👉 {label} · {resolution.split(' ')[0].replace('x', '×')}")
+        except TelegramBadRequest:
+            pass
+        await conversation.clear_video_choice(redis, chat_id)
+        await conversation.set_size(redis, chat_id, resolution)
+        preset = PRESETS.get(last["preset"]) or PRESETS[DEFAULT_PRESET]
+        status = await bot.send_message(chat_id, f"⏳ {preset.label}: {menu.text(language, 'remaking')}")
+        await jobs.enqueue(redis, {
+            "chat_id": chat_id,
+            "status_message_id": status.message_id,
+            "idea": last.get("idea", ""),
+            "brief": last.get("brief", []),
+            "preset": preset.key,
+            "resolution": resolution,
+            "plan": {"image_prompt": last["image_prompt"], "caption": last.get("caption", ""), "hashtags": [],
+                     "video_prompt": last.get("video_prompt", "")},
+        })
+        log.info("Remaking the photo for chat %s in %s", chat_id, resolution)
+    async def current_video_choice(callback: CallbackQuery) -> tuple[dict, dict] | None:
+        """The video questions' state and the last post, if this button belongs to them; else None."""
+        chat_id = callback.message.chat.id
+        choice = await conversation.get_video_choice(redis, chat_id)
+        last = await memory.get_last(redis, chat_id)
+        if not choice or choice.get("message_id") != callback.message.message_id or not last \
+                or Path(last.get("image_path", "")).stem != choice.get("stem"):
+            await callback.answer("This choice is outdated. Just type your answer.", show_alert=True)
+            return None
+        return choice, last
+
+    @router.callback_query(F.data.startswith(VIDEO_LEN))
+    async def video_length(callback: CallbackQuery) -> None:
+        if not allowed(callback.from_user.id):
+            await callback.answer("This bot is private.", show_alert=True)
+            return
+        found = await current_video_choice(callback)
+        if not found:
+            return
+        choice, _ = found
+        await callback.answer()
+        msg, chat_id = callback.message, callback.message.chat.id
+        language = await conversation.get_language(redis, chat_id)
+        five = callback.data.removeprefix(VIDEO_LEN) == "5"
+        picked = menu.text(language, "len_5" if five else "len_3")
+        try:
+            await msg.edit_text(f"{msg.text}\n\n👉 {picked}")
+        except TelegramBadRequest:
+            pass
+        question = menu.text(language, "video_more")
+        kb = InlineKeyboardBuilder()
+        kb.button(text=menu.text(language, "video_create"), callback_data=VIDEO_GO)
+        sent = await bot.send_message(chat_id, question, reply_markup=kb.as_markup())
+        await conversation.save_video_choice(redis, chat_id, {**choice, "seconds": 5.0 if five else 3.0,
+                                                              "message_id": sent.message_id})
+        history = await conversation.get_history(redis, chat_id)
+        history += [{"role": "user", "text": f"{picked} ({5 if five else 3} s)"},
+                    {"role": "model", "text": question, "action": "chat"}]
+        await conversation.save_history(redis, chat_id, history)
+
+    @router.callback_query(F.data == VIDEO_GO)
+    async def video_go(callback: CallbackQuery) -> None:
+        if not allowed(callback.from_user.id):
+            await callback.answer("This bot is private.", show_alert=True)
+            return
+        found = await current_video_choice(callback)
+        if not found:
+            return
+        choice, last = found
+        await callback.answer()
+        msg, chat_id = callback.message, callback.message.chat.id
+        language = await conversation.get_language(redis, chat_id)
+        try:
+            await msg.edit_text(f"{msg.text}\n\n👉 {menu.text(language, 'video_create')}")
+        except TelegramBadRequest:
+            pass
+        await conversation.clear_video_choice(redis, chat_id)
+        await conversation.reset(redis, chat_id)
+        # The motion the assistant planned with the post (or a gentle default), at the chosen length.
+        await queue_video(chat_id, last, {"video_prompt": "", "video_seconds": choice.get("seconds", 3.0)})
 
     @router.callback_query(F.data == VIDEO_NO)
     async def video_no(callback: CallbackQuery) -> None:
@@ -262,5 +828,18 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         except TelegramBadRequest:
             pass
         await handle(msg.chat.id, choice, msg)
+
+    async def refuse(message: Message) -> None:
+        """Only photos are allowed: anything else is not downloaded, and the user is told so."""
+        language = await conversation.get_language(redis, message.chat.id)
+        log.info("Chat %s sent something that isn't allowed (%s): not downloaded", message.chat.id,
+                 message.document.mime_type if message.document else message.content_type)
+        await message.reply(menu.text(language, "only_photos"))
+
+    @router.message()  # registered last: anything no handler above took (video, voice, sticker, audio…)
+    async def anything_else(message: Message) -> None:
+        if not allowed(message.from_user and message.from_user.id):
+            return
+        await refuse(message)
 
     return router

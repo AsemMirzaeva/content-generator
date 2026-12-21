@@ -64,7 +64,92 @@ async def forget_prefs(redis: Redis, chat_id: int) -> None:
     await redis.delete(PREFS_KEY.format(chat_id=chat_id))
 
 
+# The language the user chose at /start (a name like "Russian", or whatever they typed), and whether the
+# bot is waiting for them to type one.
+LANG_KEY = "contentgenerator:lang:{chat_id}"
+LANG_WAIT_KEY = "contentgenerator:lang_wait:{chat_id}"
+
+
+async def get_language(redis: Redis, chat_id: int) -> str | None:
+    return await redis.get(LANG_KEY.format(chat_id=chat_id))
+
+
+async def set_language(redis: Redis, chat_id: int, language: str) -> None:
+    await redis.set(LANG_KEY.format(chat_id=chat_id), language, ex=PREFS_KEEP_SECONDS)
+    await redis.delete(LANG_WAIT_KEY.format(chat_id=chat_id))
+
+
+async def wait_for_language(redis: Redis, chat_id: int) -> None:
+    await redis.set(LANG_WAIT_KEY.format(chat_id=chat_id), "1", ex=KEEP_SECONDS)
+
+
+async def is_waiting_for_language(redis: Redis, chat_id: int) -> bool:
+    return bool(await redis.exists(LANG_WAIT_KEY.format(chat_id=chat_id)))
+
+
+# A photo the user sent, waiting for them to choose the platform and what to do with it.
+UPLOAD_KEY = "contentgenerator:upload:{chat_id}"
+
+
+async def save_upload(redis: Redis, chat_id: int, upload: dict[str, Any]) -> None:
+    await redis.set(UPLOAD_KEY.format(chat_id=chat_id), json.dumps(upload), ex=KEEP_SECONDS)
+
+
+async def get_upload(redis: Redis, chat_id: int) -> dict[str, Any] | None:
+    raw = await redis.get(UPLOAD_KEY.format(chat_id=chat_id))
+    return json.loads(raw) if raw else None
+
+
+# The size the user chose for the coming video post (a resolution of presets.VIDEO_SIZES).
+SIZE_KEY = "contentgenerator:size:{chat_id}"
+
+
+async def get_size(redis: Redis, chat_id: int) -> str | None:
+    return await redis.get(SIZE_KEY.format(chat_id=chat_id))
+
+
+async def set_size(redis: Redis, chat_id: int, resolution: str | None) -> None:
+    if resolution:
+        await redis.set(SIZE_KEY.format(chat_id=chat_id), resolution, ex=KEEP_SECONDS)
+    else:
+        await redis.delete(SIZE_KEY.format(chat_id=chat_id))
+
+
+# The video questions after the first frame is confirmed: {"stem", "message_id", "seconds"}.
+VIDEO_KEY = "contentgenerator:video:{chat_id}"
+
+
+async def get_video_choice(redis: Redis, chat_id: int) -> dict[str, Any] | None:
+    raw = await redis.get(VIDEO_KEY.format(chat_id=chat_id))
+    return json.loads(raw) if raw else None
+
+
+async def save_video_choice(redis: Redis, chat_id: int, choice: dict[str, Any]) -> None:
+    await redis.set(VIDEO_KEY.format(chat_id=chat_id), json.dumps(choice), ex=KEEP_SECONDS)
+
+
+async def clear_video_choice(redis: Redis, chat_id: int) -> None:
+    await redis.delete(VIDEO_KEY.format(chat_id=chat_id))
+
+
+# Where the user is in the New post button questions: {"step": 0.., "video": bool, "message_id": int}.
+WIZARD_KEY = "contentgenerator:wizard:{chat_id}"
+
+
+async def get_wizard(redis: Redis, chat_id: int) -> dict[str, Any] | None:
+    raw = await redis.get(WIZARD_KEY.format(chat_id=chat_id))
+    return json.loads(raw) if raw else None
+
+
+async def save_wizard(redis: Redis, chat_id: int, state: dict[str, Any]) -> None:
+    await redis.set(WIZARD_KEY.format(chat_id=chat_id), json.dumps(state), ex=KEEP_SECONDS)
+
+
+async def clear_wizard(redis: Redis, chat_id: int) -> None:
+    await redis.delete(WIZARD_KEY.format(chat_id=chat_id))
+
+
 async def reset(redis: Redis, chat_id: int) -> None:
     """Start over: forget the conversation and the current choices (saved preferences stay)."""
     await redis.delete(HISTORY_KEY.format(chat_id=chat_id), OPTIONS_KEY.format(chat_id=chat_id),
-                       BRIEF_KEY.format(chat_id=chat_id))
+                       BRIEF_KEY.format(chat_id=chat_id), WIZARD_KEY.format(chat_id=chat_id))

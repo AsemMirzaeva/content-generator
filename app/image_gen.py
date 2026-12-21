@@ -51,7 +51,22 @@ def _fit_png(src: Path, dest: Path, size: str) -> None:
     )
 
 
-CLOUDFLARE_URL = "https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+def image_size(src: Path) -> tuple[int, int]:
+    """Width and height of an image file."""
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                          "-of", "csv=p=0", str(src)], capture_output=True, text=True, check=True).stdout
+    w, h = out.strip().split(",")[:2]
+    return int(w), int(h)
+
+
+def prepare_upload(cfg: Config, src: Path, resolution: str, name_hint: str) -> Path:
+    """A photo the user sent, as a PNG in the format's exact size (center-cropped), ready to edit or animate."""
+    dest = _new_path(cfg, f"{name_hint}_upload", 0)
+    _fit_png(src, dest, resolution.split(" ")[0])
+    return dest
+
+
+CLOUDFLARE_URL ="https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/@cf/black-forest-labs/flux-1-schnell"
 HF_PAUSE_SECONDS = 3600  # after a quota error, go straight to the backup for a while
 _hf_paused_until = 0.0
 

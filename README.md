@@ -12,10 +12,13 @@ Then you write what to change, and it edits **that same photo** instead of makin
 - **AI photos:** made by [Z-Image Turbo](https://huggingface.co/spaces/Tongyi-MAI/Z-Image-Turbo) on a free Hugging Face ZeroGPU Space.
 - **Edits that keep the photo:** [FLUX.1 Kontext](https://huggingface.co/spaces/black-forest-labs/FLUX.1-Kontext-Dev) changes only what you ask, e.g. "make the cup red" or "remove the girl". Each edit builds on the latest version. Caption changes are rewritten by Gemini.
 - **Captions and hashtags** in your language, styled for each platform.
-- **Local fallback:** without a Gemini key, or when Gemini is unreachable or its free daily limit is reached, the local AI ([Ollama](https://ollama.com) with `gemma3:4b`) holds the same conversation, less well.
+- **Backups that stay under the free limit:** the bot counts its Gemini requests and sends at most 12 a minute (the free tier allows 15). From the 13th, or when Gemini fails, an [Ollama](https://ollama.com) cloud model (`gemma4:31b-cloud`, needs `ollama signin`) answers instead. If that isn't set up or fails too, for example with no internet, the local AI (Ollama with `gemma3:4b`) holds the same conversation, less well.
 - **Job queue:** Redis keeps requests in line, and the bot shows status updates while it works.
 - **Full quality on request:** photos are sent compressed. Write "send full quality" to get the original file.
-- **Commands:** `/new` starts over, `/preferences` shows saved preferences, `/help` explains the bot.
+- **Language choice:** `/start` greets the user and offers Русский, English and O'zbekcha as buttons; any other language can be typed. The bot remembers it (180 days) and the assistant always answers in it.
+- **Buttons under the message box**, in one row: 🆕 New post, 🌐 Language, and 🕘 History once you've made a post. The same items, plus Preferences and Help, are in the **Menu button** next to the message box: 🆕 New post, 🕘 History, 🌐 Language, ⭐ Preferences and ❓ Help, in the user's Telegram language (English, Russian or Uzbek).
+- **History:** your last 10 posts (kept 90 days). Tap one to get its photo and caption again and keep editing it or make a video. The assistant also knows your past posts, so «like the coffee post» works.
+- **Commands:** `/start` welcome and language choice, `/new` starts over, `/preferences` shows saved preferences, `/language` changes the language, `/help` explains the bot.
 
 ## Formats
 
@@ -99,6 +102,8 @@ GEMINI_API_KEY=your-gemini-key
 # Optional
 ALLOWED_USER_IDS=            # comma-separated Telegram user IDs; empty = anyone can use the bot
 GEMINI_MODEL=gemini-3.1-flash-lite
+GEMINI_RPM_BUDGET=12         # Gemini requests per minute; from the next one on, the Ollama cloud model answers
+OLLAMA_CLOUD_MODEL=gemma4:31b-cloud   # needs `ollama signin`; leave empty to go straight to the local model
 CLOUDFLARE_ACCOUNT_ID=       # backup image generator, used when Hugging Face fails
 CLOUDFLARE_API_TOKEN=        # token with the Workers AI permission
 REDIS_URL=redis://localhost:6379/0
@@ -153,5 +158,5 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 - [ ] Kaggle as a batch lane for heavy jobs
 - [ ] Personal Flux LoRA (your face or brand style)
 - [ ] Voice-over (F5-TTS / XTTS) and subtitles (Whisper)
-- [x] Reels and Shorts videos from the photo (Wan 2.2, with an FFmpeg zoom as the backup)
+- [x] Reels and Shorts videos from the photo (Wan 2.2, with an FFmpeg zoom as the backup). New post → Video asks the size first (9:16, 1:1, 3:4 or 16:9), and the photo is generated in that size, so nothing is cut. Under the first frame, size buttons make the photo again in another size. Uploaded photos keep their own shape (nearest generator size). Then the bot asks the length (3 or 5 seconds, with a warning about time and the free limit and the video size), then asks if anything should be added; the video starts only after 🎬 Create video.
 - [ ] Talking avatar from a photo (LivePortrait)

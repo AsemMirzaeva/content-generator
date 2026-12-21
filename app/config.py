@@ -20,9 +20,14 @@ class Config:
     hf_token: str | None
     gemini_api_key: str | None = None  # Google AI Studio; without it the local AI does the talking
     gemini_model: str = "gemini-3.1-flash-lite"
+    # Requests the bot sends to Gemini in any 60 s; from the next one on, Ollama's cloud model answers.
+    # The free tier allows 15 per minute: 12 leaves room for the occasional second (hedged) request.
+    gemini_rpm_budget: int = 12
     redis_url: str = "redis://localhost:6379/0"
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "gemma3:4b"
+    # Ollama cloud model (needs `ollama signin` on this PC). Empty = skip straight to the local model.
+    ollama_cloud_model: str = ""
     image_space: str = "Tongyi-MAI/Z-Image-Turbo"
     edit_space: str = "black-forest-labs/FLUX.1-Kontext-Dev"
     video_space: str = "zerogpu-aoti/wan2-2-fp8da-aoti-faster"  # photo -> short video (Wan 2.2)
@@ -48,9 +53,11 @@ def load_config() -> Config:
         hf_token=os.getenv("HF_TOKEN") or None,
         gemini_api_key=os.getenv("GEMINI_API_KEY") or None,
         gemini_model=os.getenv("GEMINI_MODEL", Config.gemini_model),
+        gemini_rpm_budget=int(os.getenv("GEMINI_RPM_BUDGET", Config.gemini_rpm_budget)),
         redis_url=os.getenv("REDIS_URL", Config.redis_url),
         ollama_url=os.getenv("OLLAMA_URL", Config.ollama_url),
         ollama_model=os.getenv("OLLAMA_MODEL", Config.ollama_model),
+        ollama_cloud_model=os.getenv("OLLAMA_CLOUD_MODEL", Config.ollama_cloud_model).strip(),
         image_space=os.getenv("IMAGE_SPACE", Config.image_space),
         edit_space=os.getenv("EDIT_SPACE", Config.edit_space),
         video_space=os.getenv("VIDEO_SPACE", Config.video_space),

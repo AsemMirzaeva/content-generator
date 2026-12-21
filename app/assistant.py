@@ -1,13 +1,20 @@
 """The assistant the user talks to: finds out what they want, confirms, then hands over a ready post plan.
 
-Gemini (Google AI Studio API) when GEMINI_API_KEY is set; the local AI (Ollama) otherwise, or when
-Gemini fails (no network, daily free limit reached…). Both get the same instructions and history.
+Who answers, in order:
+1. Gemini (Google AI Studio API), while the bot has sent fewer than GEMINI_RPM_BUDGET requests in the
+   last 60 s (the free tier allows 15 per minute);
+2. Ollama's cloud model (OLLAMA_CLOUD_MODEL), from the next request on, or when Gemini fails;
+3. the local Ollama model, when the cloud model isn't set up or fails too (e.g. no internet).
+All of them get the same instructions and history.
 """
 
 import asyncio
+import base64
 import json
 import logging
 import time
+from collections import deque
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -40,16 +47,29 @@ the mood, colors, and the caption (tone, length, what to mention).
 "you decide", "any" or "just make it", decide yourself.
 - When it helps, give 2-4 short answer options in "options" (1-4 words each, in the user's language). \
 The user can tap one or type anything.
+- EVERY question must come with examples, so the user never faces an empty question. Always give 3-4 \
+options (they appear as buttons), and end the reply with ONE short example on a new line, like \
+"For example: cozy café" in the user's language. Don't list all the options in the reply. When you ask what \
+the photo should show, the options are 3-4 concrete, varied ideas that suit the platform and format, for \
+example "☕ Cozy café", "🌇 City at sunset", "🍰 Dessert close-up", "👗 Fashion look" (translate them, and \
+pick ideas that fit what the user already said).
 - Keep a running list of everything chosen for THIS post in "brief", and return the WHOLE list every time \
 (not only what changed). Each item: key (one of: format, subject, people, place, style, mood, colors, \
 caption_tone, caption_language, extras, avoid), label (a short name in the user's language, like "Style"), \
 value (short, in the user's language; for format, the format's name like "Instagram post"). \
 Only what the user said or agreed to; a new post starts with an empty brief.
+- DETAILS: when the user adds or names something general ("add a person", "a dog", "a car", "food"), \
+do NOT confirm yet. Ask about its details first, ONE question per message, each with 3-4 example options: \
+for a person, who they are (e.g. "👩 Young woman", "👨 Man", "👧 Child", "👴 Elderly man"), what they wear, \
+and what they are doing; for an animal, which kind and what it's doing; for an object, its look, color or \
+size. Ask 2-3 such questions, skip what the user already said, and stop early if they say "you decide". \
+Only then ask to confirm. If they give a detailed description right away, don't ask more about it.
 - Before confirming, ask once whether they have any other preferences (for example colors, something to avoid, \
 emojis, the caption's language or length), with an option like "No, that's all" in their language.
 - When you know enough, ask the user to confirm in one short sentence (their choices are shown to them \
-as a list under your message, so don't repeat them all). Put a confirm option first in "options" \
-(like "✅ Create" in their language) and a "✏️ Change something" option.
+as a list under your message, so don't repeat them all), and say they can still write anything to add. \
+"options" then has ONLY the confirm option (like "✅ Create" in their language), no "change" option: \
+they change things by typing.
 - Only after the user confirms, or clearly asks to create it now, set action "create" and fill format, \
 image_prompt, caption and hashtags; "reply" then just says you're starting.
 - A post is created ONCE. After you've set action "create", that post is done: greetings, thanks or other \
@@ -66,7 +86,7 @@ caption: ready to post, WITHOUT hashtags, in the user's language unless they ask
 Instagram: a hook line, 2-4 short lines, a call to action. YouTube: first line is a title under 70 characters, \
 then 2-3 sentences. Telegram: a clear first line, short and friendly.
 hashtags: Instagram 5-10, YouTube 3-5, Telegram 0-3; each starts with #.
-video_prompt: ONLY for ig_reel and yt_short: one ENGLISH sentence on how the scene in the photo could move \
+video_prompt: ONLY for ig_reel, yt_short and tg_story: one ENGLISH sentence on how the scene in the photo could move \
 in a short video (what the people or things do, hair or water moving, a slow camera push-in). Only motion that \
 fits the photo; no new objects, no scene changes. It's used if the user later lets you decide the video.
 
@@ -88,27 +108,29 @@ SAVED PREFERENCES (below) are the user's choices from earlier posts. Use them on
 ("same as before", "use my preferences", "like last time") or asks what they are: then put them in the brief \
 and don't ask about those things again.
 
-VIDEOS: the bot always makes the photo first. For Instagram Reels and YouTube Shorts it then offers to turn \
-the photo into a short video (the photo comes to life); for other formats only if the user asks. If the user \
+VIDEOS: the bot always makes the photo first. For Instagram Reels, YouTube Shorts and Telegram stories it then \
+offers to turn the photo into a short video (the photo comes to life); for other formats only if the user asks. \
+If the user chose a video at the start, the format is already set: ask about the photo as usual and mention \
+once that it comes to life right after. If the user \
 asks for a video before the post exists, say the photo comes first and the video is offered right after it.
-When the user says yes to the video offer, or asks for a video of the last photo, DON'T make it straight away. \
-Like for the photo, ask ONE short question at a time (action "chat") with options, always including \
-"🎲 You decide". Write the questions, options and brief in the user's language (translate the examples below):
-1. What should move or happen: suggest 2-3 ideas that fit THIS photo (see LAST POST). For a girl eating a \
-cookie, for example: "She takes a bite and smiles", "Her hair sways, she blinks", "Steam rises from the plate".
-2. The camera: "Still", "Slow zoom in", "Slow pan", "Circle around".
-3. The pace and length: "Calm, 3 s", "Calm, 5 s", "Lively, 3 s", "Lively, 5 s".
-Skip what they already said; if they say "you decide", decide yourself and go on. The video's brief has ONLY \
-the keys motion, camera and video_length (not the photo's format or style). Then ask them to confirm, with "✅ Create video" first in options and \
-"✏️ Change something". Only after they confirm set action "video" with video_prompt (one ENGLISH sentence: \
-what moves and how, the camera, and the pace, e.g. "calm, slow motion" or "lively, energetic motion") and video_seconds (3 or 5; 3 if not chosen).
+After the photo of a video format is made, the bot shows it as the video's FIRST FRAME and asks whether \
+this is how the user sees it. NEVER make the video right after that confirmation. The steps are:
+1. if they confirm the frame ("yes", "good"), ask how long the video should be: options "3 seconds · faster" \
+and "5 seconds · slower", and WARN that a longer video takes longer to make and uses more of the free daily limit;
+2. after the length, ask whether they'd like to add anything (for example how things should move), with the \
+single option "🎬 Create video";
+3. only when they tap or say create (or say "no, nothing" after step 2), set action "video": \
+video_prompt = one ENGLISH sentence on what moves and how, fitting THIS photo (see LAST POST; use its \
+planned motion if it has one), including any motion the user asked for; video_seconds = the chosen length (3 or 5).
+If they want something in the photo changed at any point, use action "edit" as usual; the bot then shows the \
+new frame and asks again. If they ask for a video of the last photo at another time, start at step 1.
 A video is 3-5 seconds made from the photo: things in it move, but no new scenes, no text and no sound.
 The bot can't make several photos in one post, or text inside the image. Say so if asked.
 
 Answer with JSON only. "language", "reply" (your message to the user) and "action" are ALWAYS required; \
 include only the other fields you need: a question needs just \
 {"language": "...", "reply": "...", "options": [...], "brief": [{"key": "...", "label": "...", "value": "..."}], "action": "chat"}; \
-add format, image_prompt, caption, hashtags (and video_prompt for ig_reel and yt_short) for "create"; edit_change, edit_target and new_caption for "edit"; video_prompt and video_seconds for "video"."""
+add format, image_prompt, caption, hashtags (and video_prompt for ig_reel, yt_short and tg_story) for "create"; edit_change, edit_target and new_caption for "edit"; video_prompt and video_seconds for "video"."""
 
 GEMINI_SCHEMA = {
     "type": "OBJECT",
@@ -149,8 +171,48 @@ def _lines(items: list[dict[str, str]]) -> str:
     return "\n".join(f"- {i['label']}: {i['value']}" for i in items)
 
 
-def _instructions(last: dict[str, Any] | None, prefs: list[dict[str, str]]) -> str:
-    text = INSTRUCTIONS + "\n\nSAVED PREFERENCES (only if the user asks for them): " + (f"\n{_lines(prefs)}" if prefs else "none yet.")
+def _past_posts(posts: list[dict[str, Any]], last: dict[str, Any] | None) -> str:
+    """Earlier posts (not the current one), so the user can say "like the coffee post"."""
+    earlier = [p for p in posts if not last or p.get("id") != last.get("id")][:9]
+    if not earlier:
+        return ""
+    lines = []
+    for i, p in enumerate(earlier, 1):
+        preset = PRESETS.get(p.get("preset", ""))
+        when = time.strftime("%d %b", time.localtime(p["created"])) if p.get("created") else "earlier"
+        first_line = (p.get("caption") or "").strip().split("\n")[0][:100]
+        lines.append(f"{i}. {when}, {preset.label if preset else p.get('preset')}: "
+                     f"{(p.get('idea') or p.get('image_prompt', ''))[:150]} | caption: {first_line}")
+    return (
+        "\n\nPAST POSTS (newest first; use them ONLY when the user refers to one, e.g. \"like the coffee post\" "
+        "or \"same style as last week\"; then copy what they want from it into the new post's brief). "
+        "You can only edit or animate the LAST POST: to change an older one, tell the user to tap the "
+        "History button and open it.\n" + "\n".join(lines)
+    )
+
+
+def _chosen(brief: list[dict[str, str]]) -> str:
+    """What's already decided for this post (e.g. the format the user tapped), so it's never asked again."""
+    if not brief:
+        return ""
+    text = "\n\nALREADY CHOSEN for this post (keep these in \"brief\" and NEVER ask about them again):\n" + _lines(brief)
+    fmt = next((b["value"] for b in brief if b["key"] == "format"), "")
+    key = next((p.key for p in PRESETS.values() if p.label == fmt), "")
+    if key:
+        text += (f"\nThe user picked the format with buttons: {key} = {fmt}. Do NOT ask where they will post it, "
+                 "which platform, or Reel vs Story (they are the same size). Start with what the photo should show.")
+    return text
+
+
+def _instructions(last: dict[str, Any] | None, prefs: list[dict[str, str]], language: str | None = None,
+                  posts: list[dict[str, Any]] | None = None, brief: list[dict[str, str]] | None = None) -> str:
+    text = INSTRUCTIONS + _chosen(brief or [])
+    if language:
+        text += (f"\n\nLANGUAGE: the user chose {language} for this bot. Set \"language\" to {language} and write "
+                 f"EVERYTHING the user sees in {language}, even if they write in another language. Only the caption "
+                 "may be in another language, if they ask for that.")
+    text += _past_posts(posts or [], last)
+    text += "\n\nSAVED PREFERENCES (only if the user asks for them): " + (f"\n{_lines(prefs)}" if prefs else "none yet.")
     if not last:
         return text + "\n\nLAST POST: none yet."
     preset = PRESETS.get(last.get("preset", ""))
@@ -158,7 +220,9 @@ def _instructions(last: dict[str, Any] | None, prefs: list[dict[str, str]]) -> s
         text + "\n\nLAST POST (already sent; only if the user refers to it):\n"
         f"- format: {preset.label if preset else last.get('preset')}\n"
         + (f"{_lines(last['brief'])}\n" if last.get("brief") else "")
-        + f"- photo: {last.get('image_prompt', '')}\n"
+        + f"- photo: {last.get('image_prompt') or ''}"
+        + (" (the user's OWN photo, which they sent; edit it as asked, never say you made it)" if last.get("uploaded") else "")
+        + "\n"
         f"- caption: {last.get('caption', '')}\n"
         + ("- video: already made from this photo" if last.get("video_path")
            else "- video: offered, not made yet" if preset and preset.video else "- video: none")
@@ -178,9 +242,21 @@ def _clean_brief(raw: Any) -> list[dict[str, str]]:
     return [items[k] for k in BRIEF_KEYS if k in items]
 
 
-GEMINI_TIMEOUT = 15  # seconds; after that the local AI answers instead
+GEMINI_TIMEOUT = 15  # seconds; after that the backup answers instead
 GEMINI_HEDGE_AFTER = 2.5  # seconds; Gemini usually answers in 1-2 s but sometimes stalls for 5+
 _session: aiohttp.ClientSession | None = None
+_gemini_sent: deque[float] = deque()  # when each recent request went to Gemini (time.monotonic())
+
+
+def _gemini_slot(cfg: Config) -> bool:
+    """Take one of the per-minute Gemini requests, if any is left. Counts every HTTP request sent."""
+    now = time.monotonic()
+    while _gemini_sent and now - _gemini_sent[0] >= 60:
+        _gemini_sent.popleft()
+    if len(_gemini_sent) >= cfg.gemini_rpm_budget:
+        return False
+    _gemini_sent.append(now)
+    return True
 
 
 def _http() -> aiohttp.ClientSession:
@@ -217,7 +293,7 @@ async def _gemini(cfg: Config, system: str, history: list[dict[str, str]]) -> di
     tasks = [asyncio.create_task(_gemini_once(cfg, payload))]
     try:
         done, _ = await asyncio.wait(tasks, timeout=GEMINI_HEDGE_AFTER)
-        if not done:
+        if not done and _gemini_slot(cfg):  # the second request counts towards the per-minute limit too
             log.info("Gemini is slow, sending the request a second time")
             tasks.append(asyncio.create_task(_gemini_once(cfg, payload)))
         error: BaseException | None = None
@@ -234,23 +310,73 @@ async def _gemini(cfg: Config, system: str, history: list[dict[str, str]]) -> di
             task.cancel()
 
 
-async def _ollama(cfg: Config, system: str, history: list[dict[str, str]], temperature: float = 0.5) -> dict[str, Any]:
+OLLAMA_CLOUD_TIMEOUT = 60  # seconds; after that the local model answers instead
+
+
+async def _ollama(cfg: Config, system: str, history: list[dict[str, str]], temperature: float = 0.5,
+                  cloud: bool = False) -> dict[str, Any]:
     payload = {
-        "model": cfg.ollama_model,
+        "model": cfg.ollama_cloud_model if cloud else cfg.ollama_model,
         "stream": False,
         "format": "json",  # a strict schema makes the small model leave fields empty
-        "keep_alive": "30m",
         "options": {"temperature": temperature},
-        # The recent part of the conversation only: the small model is slow and has a short memory (4096 tokens).
+        # The cloud model gets the whole conversation; the small local one only the recent part,
+        # because it is slow and has a short memory (4096 tokens).
         "messages": [{"role": "system", "content": system}]
         + [{"role": "assistant" if m["role"] == "model" else "user", "content": m["text"]}
-           for m in history[-OLLAMA_HISTORY:]],
+           for m in (history if cloud else history[-OLLAMA_HISTORY:])],
     }
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=240)) as session:
+    if not cloud:
+        payload["keep_alive"] = "30m"
+    timeout = OLLAMA_CLOUD_TIMEOUT if cloud else 240
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
         async with session.post(f"{cfg.ollama_url}/api/chat", json=payload) as resp:
             resp.raise_for_status()
             data = await resp.json()
     return json.loads(data["message"]["content"])
+
+
+PHOTO_CAPTION = """\
+Look at this photo the user wants to post as a {format}. Answer with JSON only:
+{{"description": "one ENGLISH sentence describing what is in the photo (subject, setting, light, mood)",
+  "caption": "a ready-to-post caption WITHOUT hashtags, in {language}",
+  "hashtags": ["#..."]}}
+Caption style: Instagram: a hook line, 2-4 short lines, a call to action. YouTube: first line is a title under \
+70 characters, then 2-3 sentences. Telegram: a clear first line, short and friendly. Plain text, no Markdown.
+Hashtags: Instagram 5-10, YouTube 3-5, Telegram 0-3."""
+
+
+async def caption_for_photo(cfg: Config, image: Path, format_label: str, language: str) -> dict[str, Any]:
+    """Describe a photo the user sent and write its caption: Gemini (it can see images), else the local model
+    (gemma3 can see images too). Raises if neither answers."""
+    data = base64.b64encode(image.read_bytes()).decode()
+    prompt = PHOTO_CAPTION.format(format=format_label, language=language)
+    if cfg.gemini_api_key and _gemini_slot(cfg):
+        try:
+            payload = {
+                "contents": [{"role": "user", "parts": [{"inline_data": {"mime_type": "image/png", "data": data}},
+                                                        {"text": prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json"},
+            }
+            return _clean_photo_caption(await _gemini_once(cfg, payload))
+        except Exception as exc:
+            log.warning("Gemini couldn't caption the photo, using the local AI: %r", exc)
+    payload = {"model": cfg.ollama_model, "stream": False, "format": "json", "keep_alive": "30m",
+               "messages": [{"role": "user", "content": prompt, "images": [data]}]}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=240)) as session:
+        async with session.post(f"{cfg.ollama_url}/api/chat", json=payload) as resp:
+            resp.raise_for_status()
+            return _clean_photo_caption(json.loads((await resp.json())["message"]["content"]))
+
+
+def _clean_photo_caption(raw: dict[str, Any]) -> dict[str, Any]:
+    hashtags = raw.get("hashtags") if isinstance(raw.get("hashtags"), list) else []
+    caption = str(raw.get("caption") or "").strip()
+    if not caption:
+        raise ValueError("no caption in the answer")
+    tags = " ".join(t if str(t).startswith("#") else f"#{t}" for t in (str(h).strip() for h in hashtags) if t)
+    return {"description": str(raw.get("description") or "").strip(),
+            "caption": caption + (f"\n\n{tags}" if tags else "")}
 
 
 def _seconds(value: Any) -> float:
@@ -307,16 +433,19 @@ def _just_created(history: list[dict[str, str]]) -> bool:
 
 
 async def respond(cfg: Config, history: list[dict[str, str]], last: dict[str, Any] | None,
-                  prefs: list[dict[str, str]]) -> dict[str, Any]:
+                  prefs: list[dict[str, str]], language: str | None = None,
+                  posts: list[dict[str, Any]] | None = None,
+                  brief: list[dict[str, str]] | None = None) -> dict[str, Any]:
     """The assistant's next turn. `history` ends with the user's new message. Raises if no AI answers.
 
     A post is never created twice in a row: models tend to repeat their last action, so after a "create"
     another "create" is refused and the model is asked again for a normal reply.
     """
-    turn = await _respond(cfg, history, _instructions(last, prefs))
+    system = _instructions(last, prefs, language, posts, brief)
+    turn = await _respond(cfg, history, system)
     if turn["action"] == "create" and _just_created(history):
         log.info("Refused a repeated create; asking again")
-        turn = await _respond(cfg, history, _instructions(last, prefs) + NO_REPEAT)
+        turn = await _respond(cfg, history, system + NO_REPEAT)
         if turn["action"] == "create":
             turn["action"], turn["options"] = "chat", []
             turn["reply"] = _post_is_ready(history[-1]["text"])
@@ -324,21 +453,38 @@ async def respond(cfg: Config, history: list[dict[str, str]], last: dict[str, An
 
 
 async def _respond(cfg: Config, history: list[dict[str, str]], system: str) -> dict[str, Any]:
+    ask_more = _ask_more(history[-1]["text"] if history else "")
     if cfg.gemini_api_key:
+        if _gemini_slot(cfg):
+            started = time.monotonic()
+            try:
+                turn = _clean(await _gemini(cfg, system, history))
+                log.info("Gemini answered in %.1f s", time.monotonic() - started)
+                turn["reply"] = turn["reply"] or ask_more
+                return turn
+            except Exception as exc:
+                log.warning("Gemini failed after %.1f s, using the backup for this message: %r",
+                            time.monotonic() - started, exc)
+        else:
+            log.info("Gemini's per-minute budget (%d) is used up, using the backup", cfg.gemini_rpm_budget)
+
+    if cfg.ollama_cloud_model:
         started = time.monotonic()
         try:
-            turn = _clean(await _gemini(cfg, system, history))
-            log.info("Gemini answered in %.1f s", time.monotonic() - started)
-            turn["reply"] = turn["reply"] or _ask_more(history[-1]["text"] if history else "")
-            return turn
+            turn = _clean(await _ollama(cfg, system, history, cloud=True))
+            if turn["reply"] or turn["action"] != "chat":
+                log.info("Ollama cloud (%s) answered in %.1f s", cfg.ollama_cloud_model, time.monotonic() - started)
+                turn["reply"] = turn["reply"] or ask_more
+                return turn
+            log.warning("Ollama cloud gave an empty answer, using the local AI")
         except Exception as exc:
-            log.warning("Gemini failed after %.1f s, using the local AI for this message: %r",
-                        time.monotonic() - started, exc)
+            log.warning("Ollama cloud failed after %.1f s, using the local AI: %r", time.monotonic() - started, exc)
+
     raw = await _ollama(cfg, system, history)
     if not str(raw.get("reply") or "").strip():  # the small model sometimes answers "{}": ask once more, differently
         raw = await _ollama(cfg, system, history, temperature=1.0)
     turn = _clean(raw)
-    turn["reply"] = turn["reply"] or _ask_more(history[-1]["text"] if history else "")
+    turn["reply"] = turn["reply"] or ask_more
     return turn
 
 
