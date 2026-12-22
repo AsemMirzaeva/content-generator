@@ -20,6 +20,8 @@ Then you write what to change, and it edits **that same photo** instead of makin
 - **History:** your last 10 posts (kept 90 days). Tap one to get its photo and caption again and keep editing it or make a video. The assistant also knows your past posts, so «like the coffee post» works.
 - **Commands:** `/start` welcome and language choice, `/new` starts over, `/preferences` shows saved preferences, `/language` changes the language, `/help` explains the bot.
 
+- **Videos on this PC's graphics card:** Wan 2.2 runs in ComfyUI on the local GPU (`start.bat` starts it); the online Space is the backup when ComfyUI isn't running.
+
 ## Formats
 
 | Button | Size | Ratio |
@@ -134,6 +136,7 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 | `app/assistant.py` | The conversation: Gemini, with the local AI as a fallback |
 | `app/conversation.py` | Each chat's conversation, current choices and saved preferences |
 | `app/captions.py` | Ollama: image prompts and captions when the assistant didn't write them; model warm-up |
+| `app/comfy.py` | The local GPU: ComfyUI client and the Wan 2.2 video workflow |
 | `app/image_gen.py` | Z-Image Turbo (new photos) and FLUX.1 Kontext (edits); FLUX.1 schnell on Cloudflare as the backup |
 | `app/worker.py` | Processes queued jobs: new posts and edits |
 | `app/jobs.py` | Redis job queue |
@@ -158,5 +161,5 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 - [ ] Kaggle as a batch lane for heavy jobs
 - [ ] Personal Flux LoRA (your face or brand style)
 - [ ] Voice-over (F5-TTS / XTTS) and subtitles (Whisper)
-- [x] Reels and Shorts videos from the photo (Wan 2.2, with an FFmpeg zoom as the backup). New post → Video asks the size first (9:16, 1:1, 3:4 or 16:9), and the photo is generated in that size, so nothing is cut. Under the first frame, size buttons make the photo again in another size. Uploaded photos keep their own shape (nearest generator size). Then the bot asks the length (3 or 5 seconds, with a warning about time and the free limit and the video size), then asks if anything should be added; the video starts only after 🎬 Create video.
+- [x] Reels and Shorts videos from the photo: Wan 2.2 on this PC's graphics card through ComfyUI (about 3.5 min for 3 s, 6 min for 5 s), then the Hugging Face Space, then an FFmpeg zoom. New post asks the size with buttons, for photos and videos (1:1, 16:9, 4:3, 9:16 or 3:4), and the photo is generated in that size, so nothing is cut. Under the first frame, size buttons make the photo again in another size. Uploaded photos keep their own shape (nearest generator size). Then the bot asks the length (3 or 5 seconds, with a warning about time and the free limit and the video size), then asks if anything should be added; the video starts only after 🎬 Create video.
 - [ ] Talking avatar from a photo (LivePortrait)

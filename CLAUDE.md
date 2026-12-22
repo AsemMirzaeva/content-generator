@@ -36,7 +36,7 @@ The full user-facing description, setup steps and file table are in `README.md`.
   - edit (FLUX.1 Kontext FP8, 20 steps): about 58 s
   - video 480×832, 81 frames = 5 s at 16 fps (Wan 2.2 I2V 14B Q5_K_M, 4+4 Lightning steps): about 350 s (400 s with loading); NVENC MP4 encode under 1 s
   - peak VRAM 13.4–15.7 GB of 16.3 for every model, so only one GPU job at a time, and Ollama must not hold VRAM during jobs
-- Not connected to the bot yet (plan steps 5–8).
+- Videos are connected (22 Dec 2026): `app/comfy.py` runs Wan 2.2 on ComfyUI first when it answers on `COMFY_URL` (default http://127.0.0.1:8188, checked every 30 s), then the HF Space, then the FFmpeg zoom. `start.bat` starts ComfyUI minimized. Ollama's model is unloaded before each GPU job. Photos and edits still use the online services.
 - Installed but not used by the bot: HunyuanVideo-Foley sound effects (ComfyUI add-on `ComfyUI-HunyuanVideo-Foley`, FP8 models in `models\foley`, test `C:\AI\benchmark\bench_foley.py`: 5 s clip in 67.5 s with models loaded, 169 s with loading, peak 7.9 GB VRAM). License: Tencent Hunyuan Community (not EU/UK/South Korea).
 
 ## Status (19 Dec 2026)

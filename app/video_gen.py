@@ -1,16 +1,19 @@
-"""Turns a post's photo into a short vertical video.
+"""Turns a post's photo into a short video.
 
-- Main: Wan 2.2 image-to-video on a free Hugging Face ZeroGPU Space: things in the photo really move
+- Main: Wan 2.2 image-to-video on this PC's GPU (ComfyUI, app/comfy.py): ~3.5 min for 3 s, ~6 min for 5 s.
+- Next (ComfyUI not running or failing): Wan 2.2 on a free Hugging Face ZeroGPU Space: things in the photo really move
   (about 3.5 s, made in ~45 s, upscaled here to the post's size).
 - Backup (Space down or GPU quota used up): FFmpeg makes a slow zoom over the photo, so a video always arrives.
 """
 
 import logging
 import subprocess
+import tempfile
 from pathlib import Path
 
 from gradio_client import handle_file
 
+from app import comfy
 from app.config import Config
 from app.image_gen import _client
 
@@ -28,6 +31,12 @@ def size(resolution: str) -> tuple[str, str]:
 def animate(cfg: Config, image: Path, motion: str, resolution: str, seconds: float = SECONDS) -> tuple[Path, bool]:
     """Make an MP4 next to the photo. Returns (path, ai) where ai=False means the zoom backup was used."""
     dest = image.with_suffix(".mp4")
+    if comfy.available(cfg):
+        try:
+            _animate_local(cfg, image, motion, resolution, dest, seconds)
+            return dest, True
+        except Exception as exc:
+            log.warning("Local GPU video failed, trying the online Space: %r", exc)
     try:
         _animate_hf(cfg, image, motion, resolution, dest, seconds)
         return dest, True
@@ -35,6 +44,20 @@ def animate(cfg: Config, image: Path, motion: str, resolution: str, seconds: flo
         log.warning("AI video failed, making a zoom video instead: %r", exc)
     _zoom(image, resolution, dest, seconds)
     return dest, False
+
+
+def _animate_local(cfg: Config, image: Path, motion: str, resolution: str, dest: Path, seconds: float) -> None:
+    """Wan 2.2 on this PC's GPU, made at ~480p and upscaled to the post's size."""
+    prompt = f"{motion}. Smooth, natural motion, stable camera, high quality animation."
+    log.info("Video prompt (local GPU): %s", prompt)
+    w, h = (int(x) for x in size(resolution))
+    vw, vh = comfy.video_size(w, h)
+    name = comfy.upload(cfg, image)
+    with tempfile.TemporaryDirectory() as tmp:
+        src = comfy.run(cfg, comfy.video(name, prompt, vw, vh, min(max(seconds, 1.0), 5.0), image.stem),
+                        Path(tmp), timeout=1500)[0]
+        vf = f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},fps={FPS}"
+        _ffmpeg(["-i", str(src), "-vf", vf], dest)
 
 
 def _animate_hf(cfg: Config, image: Path, motion: str, resolution: str, dest: Path, seconds: float) -> None:

@@ -369,6 +369,47 @@ async def caption_for_photo(cfg: Config, image: Path, format_label: str, languag
             return _clean_photo_caption(json.loads((await resp.json())["message"]["content"]))
 
 
+PHOTO_MOTION = """\
+Look at this photo: it will be the first frame of a short video (3-5 seconds) made by an image-to-video AI. \
+Answer with JSON only:
+{"description": "one ENGLISH sentence: what is in the photo",
+ "motion": "one or two ENGLISH sentences: how the things in THIS photo should realistically move"}
+Rules for "motion": name the real objects (e.g. "four fighter jets", not "the objects"); describe motion that \
+is physically real for them (jets and cars stay rigid and move forward, people move naturally, water flows); \
+say which things stay still; keep it calm and simple; no new objects, no camera cuts."""
+
+
+async def motion_for_photo(cfg: Config, image: Path) -> str:
+    """How a photo should move in a video, in English, written by an AI that sees the photo (Gemini, else the
+    local gemma3). The video AI only gets text, so without this it guesses, e.g. makes jets flap their wings.
+    Returns "" if no AI answers."""
+    data = base64.b64encode(image.read_bytes()).decode()
+    raw: dict[str, Any] = {}
+    if cfg.gemini_api_key and _gemini_slot(cfg):
+        try:
+            raw = await _gemini_once(cfg, {
+                "contents": [{"role": "user", "parts": [{"inline_data": {"mime_type": "image/png", "data": data}},
+                                                        {"text": PHOTO_MOTION}]}],
+                "generationConfig": {"responseMimeType": "application/json"},
+            })
+        except Exception as exc:
+            log.warning("Gemini couldn't describe the photo's motion, using the local AI: %r", exc)
+    if not raw:
+        try:
+            payload = {"model": cfg.ollama_model, "stream": False, "format": "json", "keep_alive": 0,
+                       "messages": [{"role": "user", "content": PHOTO_MOTION, "images": [data]}]}
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
+                async with session.post(f"{cfg.ollama_url}/api/chat", json=payload) as resp:
+                    resp.raise_for_status()
+                    raw = json.loads((await resp.json())["message"]["content"])
+        except Exception as exc:
+            log.warning("No AI could describe the photo's motion: %r", exc)
+            return ""
+    description = str(raw.get("description") or "").strip().rstrip(".")
+    motion = str(raw.get("motion") or "").strip()
+    return f"{description}. {motion}".strip(". ") if motion else ""
+
+
 def _clean_photo_caption(raw: dict[str, Any]) -> dict[str, Any]:
     hashtags = raw.get("hashtags") if isinstance(raw.get("hashtags"), list) else []
     caption = str(raw.get("caption") or "").strip()

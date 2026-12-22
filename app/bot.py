@@ -17,9 +17,9 @@ from redis.asyncio import Redis
 
 from app import assistant, conversation, image_gen, jobs, memory, menu
 from app.config import Config
-from app.presets import (CHOICES, PLATFORM_BUTTONS, PRESETS, VIDEO_SIZES, nearest_shape, resolution_of,
+from app.presets import (CHOICES, PLATFORM_BUTTONS, PRESETS, VIDEO_SIZES, nearest_size, resolution_of,
                          size_label)
-from app.worker import REMAKE, VIDEO_NO, VIDEO_OFFER, VIDEO_YES, _offer_video, motion_prompt, size_keyboard
+from app.worker import REMAKE, VIDEO_NO, preview, VIDEO_OFFER, VIDEO_YES, _offer_video, motion_prompt, size_keyboard
 
 log = logging.getLogger(__name__)
 
@@ -70,7 +70,7 @@ WIZ = "wiz:"  # + the option's number, or "create" / "change"
 UPLOAD = "up:"  # + platform code; then "up:<platform>:edit" / ":video" / ":caption"
 UPLOAD_ACTIONS = ("edit", "video", "caption")
 VIDEO_LEN = "vlen:"  # + "3" or "5" (seconds)
-NEW_SIZE = "nsize:"  # + platform code + ":" + a key of VIDEO_SIZES (New post -> Video -> size)
+NEW_SIZE = "nsize:"  # + platform code + ":" + "p" or "v" (photo/video) + ":" + a key of VIDEO_SIZES
 VIDEO_GO = "vgo"
 IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}  # images accepted as files
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # bots can't download bigger files from Telegram
@@ -116,7 +116,7 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
     async def queue_post(chat_id: int, turn: dict, history: list[dict[str, str]], brief: list[dict]) -> str:
         preset = PRESETS.get(turn["format"]) or PRESETS[DEFAULT_PRESET]
         status = await bot.send_message(chat_id, f"⏳ {preset.label}: in the queue…")
-        size = await conversation.get_size(redis, chat_id) if preset.video else None
+        size = await conversation.get_size(redis, chat_id)  # chosen with the size buttons (None: the format's)
         position = await jobs.enqueue(redis, {
             "chat_id": chat_id,
             "status_message_id": status.message_id,
@@ -160,6 +160,14 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         image = Path(last["image_path"])
         preset = PRESETS.get(last["preset"]) or PRESETS[DEFAULT_PRESET]
         size = resolution_of(last)  # the photo was made in the chosen size, so the video has it too
+        if not turn["video_prompt"] and not last.get("video_prompt"):
+            # No motion planned for this photo (e.g. the user's own photo): an AI looks at it and describes how
+            # its real objects should move. Otherwise the video AI guesses (jets ended up flapping like birds).
+            described = await assistant.motion_for_photo(cfg, image)
+            if described:
+                log.info("Motion written from the photo: %s", described)
+                last = {**last, "video_prompt": described}
+                await memory.save_last(redis, chat_id, last)
         status = await bot.send_message(chat_id, f"⏳ {preset.label}: video in the queue…")
         position = await jobs.enqueue(redis, {
             "chat_id": chat_id,
@@ -364,33 +372,26 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
 
         video = parts[1] == "video"
         preset = PRESETS[CHOICES[parts[0]][1 if video else 0]]
-        if video:  # a video: ask its size first, so the photo (the first frame) is made in that size
-            usual = preset.resolution
-            kb = InlineKeyboardBuilder()
-            for key, (label, resolution) in VIDEO_SIZES.items():
-                star = " ⭐" if resolution == usual else ""
-                kb.button(text=f"{label} · {resolution.split(' ')[0].replace('x', '×')}{star}",
-                          callback_data=f"{NEW_SIZE}{parts[0]}:{key}")
-            kb.adjust(2)
-            await msg.edit_text(f"{msg.text}\n👉 {menu.text(language, 'video')}\n\n"
-                                f"{menu.text(language, 'video_size', platform=preset.label)}",
-                                reply_markup=kb.as_markup())
-            return
-        try:  # show both choices, remove the buttons
-            await msg.edit_text(f"{msg.text}\n👉 {menu.text(language, 'photo')}")
-        except TelegramBadRequest:
-            pass
-        await start_questions(chat_id, language, parts[0], video=False)
+        # Photo or video: the user picks the size, and the photo is made in it (nothing is cut off).
+        usual = preset.resolution
+        kb = InlineKeyboardBuilder()
+        for key, (label, resolution) in VIDEO_SIZES.items():
+            star = " ⭐" if resolution == usual else ""
+            kb.button(text=f"{label}{star}", callback_data=f"{NEW_SIZE}{parts[0]}:{'v' if video else 'p'}:{key}")
+        kb.adjust(3, 2)
+        await msg.edit_text(f"{msg.text}\n👉 {menu.text(language, 'video' if video else 'photo')}\n\n"
+                            f"{menu.text(language, 'video_size', platform=preset.label)}",
+                            reply_markup=kb.as_markup())
 
     @router.callback_query(F.data.startswith(NEW_SIZE))
     async def new_post_size(callback: CallbackQuery) -> None:
-        """New post, video: the size is chosen; then the topic, style and mood questions."""
+        """New post: the size is chosen (photo or video); then the topic, style and mood questions."""
         if not allowed(callback.from_user.id):
             await callback.answer("This bot is private.", show_alert=True)
             return
         msg, chat_id = callback.message, callback.message.chat.id
-        platform_code, _, key = callback.data.removeprefix(NEW_SIZE).partition(":")
-        if platform_code not in CHOICES or key not in VIDEO_SIZES:
+        platform_code, kind, key = (callback.data.removeprefix(NEW_SIZE).split(":") + ["", ""])[:3]
+        if platform_code not in CHOICES or kind not in ("p", "v") or key not in VIDEO_SIZES:
             await callback.answer()
             return
         await callback.answer()
@@ -400,7 +401,7 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
             await msg.edit_text(f"{msg.text}\n👉 {label} · {resolution.split(' ')[0].replace('x', '×')}")
         except TelegramBadRequest:
             pass
-        await start_questions(chat_id, language, platform_code, video=True, resolution=resolution)
+        await start_questions(chat_id, language, platform_code, video=kind == "v", resolution=resolution)
 
     async def start_questions(chat_id: int, language: str | None, platform_code: str, video: bool,
                               resolution: str | None = None) -> None:
@@ -523,7 +524,8 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
 
     @router.callback_query(F.data.startswith(UPLOAD))
     async def upload_choice(callback: CallbackQuery) -> None:
-        """Uploaded photo, step 1: platform -> ask what to do. Step 2: edit, video or caption."""
+        """Uploaded photo, step 1: platform -> ask what to do. Step 2: edit, video or caption -> ask the size.
+        Step 3: the size -> the photo is cropped to it and the action starts."""
         if not allowed(callback.from_user.id):
             await callback.answer("This bot is private.", show_alert=True)
             return
@@ -550,16 +552,28 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         action = parts[1]
         if action not in UPLOAD_ACTIONS:
             return
-        try:  # show both choices, remove the buttons
-            await msg.edit_text(f"{msg.text}\n👉 {menu.text(language, f'act_{action}')}")
+        raw = Path(upload["raw"])
+        if len(parts) == 2:  # the action is chosen: the user picks the size (⭐ = closest to the photo)
+            closest = nearest_size(*await asyncio.to_thread(image_gen.image_size, raw))
+            kb = InlineKeyboardBuilder()
+            for key, (label, resolution) in VIDEO_SIZES.items():
+                kb.button(text=f"{label}{' ⭐' if resolution == closest else ''}",
+                          callback_data=f"{UPLOAD}{parts[0]}:{action}:{key}")
+            kb.adjust(3, 2)
+            await msg.edit_text(f"{msg.text}\n👉 {menu.text(language, f'act_{action}')}\n\n"
+                                f"{menu.text(language, 'upload_size')}", reply_markup=kb.as_markup())
+            return
+        if parts[2] not in VIDEO_SIZES:
+            return
+        label, resolution = VIDEO_SIZES[parts[2]]
+        try:  # show the choice, remove the buttons
+            await msg.edit_text(f"{msg.text}\n👉 {label} · {resolution.split(' ')[0].replace('x', '×')}")
         except TelegramBadRequest:
             pass
         video = action == "video"
         preset = PRESETS[CHOICES[parts[0]][1 if video else 0]]
-        # The photo keeps its own shape (the nearest size the generators support, so at most a sliver is cut);
-        # it becomes the "last post", so edits and videos work as usual.
-        raw = Path(upload["raw"])
-        resolution = nearest_shape(*await asyncio.to_thread(image_gen.image_size, raw))
+        # The photo, cropped from the center to the chosen size; it becomes the "last post", so edits and
+        # videos work as usual.
         path = await asyncio.to_thread(image_gen.prepare_upload, cfg, raw, resolution, preset.key)
         post = {"id": path.stem, "idea": "the user's own photo", "preset": preset.key, "image_prompt": "",
                 "caption": "", "image_path": str(path), "uploaded": True, "resolution": resolution,
@@ -591,7 +605,8 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
             await bot.send_message(chat_id, question)
             await conversation.save_history(redis, chat_id, [{"role": "model", "text": question, "action": "chat"}])
         else:  # video: show the photo in the video's size as the first frame, and ask to confirm it
-            await bot.send_photo(chat_id, FSInputFile(path), caption=f"{preset.label} · {size_label(resolution)}")
+            await bot.send_photo(chat_id, FSInputFile(await asyncio.to_thread(preview, path)),
+                                 caption=f"{preset.label} · {size_label(resolution)}")
             await _offer_video(bot, redis, chat_id, path)
 
     @router.callback_query(F.data.startswith(HISTORY))
@@ -611,7 +626,7 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         label = f"{preset.label} · {size_label(resolution_of(post))}" if preset else ""
         image = Path(post.get("image_path", ""))
         if post.get("image_path") and image.exists():
-            await bot.send_photo(chat_id, FSInputFile(image), caption=label)
+            await bot.send_photo(chat_id, FSInputFile(await asyncio.to_thread(preview, image)), caption=label)
         else:
             await bot.send_message(chat_id, f"{label} {menu.text(language, 'file_gone')}")
         if post.get("caption"):

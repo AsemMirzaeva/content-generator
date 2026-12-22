@@ -3,6 +3,7 @@
 Resolutions must match the options offered by the Z-Image Turbo Space exactly.
 """
 
+import math
 from dataclasses import dataclass
 
 
@@ -41,13 +42,14 @@ PLATFORM_BUTTONS = {"ig": "📷 Instagram", "yt": "▶️ YouTube", "tg": "✈�
 
 
 
-# Video sizes the user can choose: key -> (button label, the generator's resolution). The photo is MADE in the
-# chosen size (these are sizes the photo generator offers), so nothing is cut off.
+# Sizes the user chooses with buttons, for photos and videos: key -> (button label, the generator's resolution).
+# The photo is MADE in the chosen size (these are sizes the photo generator offers), so nothing is cut off.
 VIDEO_SIZES: dict[str, tuple[str, str]] = {
-    "916": ("📱 9:16", "864x1536 ( 9:16 )"),
     "11": ("⬛ 1:1", "1024x1024 ( 1:1 )"),
-    "34": ("🖼 3:4", "1104x1472 ( 3:4 )"),
     "169": ("🖥 16:9", "1536x864 ( 16:9 )"),
+    "43": ("🖼 4:3", "1472x1104 ( 4:3 )"),
+    "916": ("📱 9:16", "864x1536 ( 9:16 )"),
+    "34": ("▯ 3:4", "1104x1472 ( 3:4 )"),
 }
 
 
@@ -74,3 +76,10 @@ def nearest_shape(width: int, height: int) -> str:
         w, h = res.split(" ")[0].split("x")
         return int(w) / int(h)
     return min(SHAPES, key=lambda r: abs(math.log(ratio(r) / (width / height))))
+
+def nearest_size(width: int, height: int) -> str:
+    """The button size (VIDEO_SIZES) whose shape is closest to width x height: the least is cut off."""
+    def ratio(res: str) -> float:
+        w, h = res.split(" ")[0].split("x")
+        return int(w) / int(h)
+    return min((res for _, res in VIDEO_SIZES.values()), key=lambda r: abs(math.log(ratio(r) / (width / height))))

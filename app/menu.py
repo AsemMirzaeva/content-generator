@@ -21,11 +21,12 @@ TEXTS = {
         "video_check": "🎬 This is the first frame of your video ({size}). Is this how you see it?\n\n"
                        "If not, write what to change in the photo.",
         "video_ok": "✅ Yes, it looks good",
-        "video_length": "⏱ How long should the video be?\n\n⚠️ The longer the video, the longer it takes to make, "
-                        "and it uses more of the free daily limit.",
-        "video_size": "📐 Which size should the video be? ⭐ is the usual size for {platform}.\nThe photo is made in this size, so nothing is cut off.",
+        "video_length": "⏱ How long should the video be?\n\n⚠️ A longer video takes longer to make: "
+                        "about 3–4 min for 3 seconds, about 6–7 min for 5 seconds.",
+        "video_size": "📐 Which size? ⭐ is the usual size for {platform}.\nThe photo is made in this size, so nothing is cut off.",
         "sizes_hint": "📐 Want another size? Tap it below: I'll make the photo again in that size.",
         "remaking": "making the photo again in the new size…",
+        "upload_size": "📐 Which size? ⭐ is the closest to your photo, so the least is cut off.\nOther sizes crop the photo from the center.",
         "own_photo_size": "Your own photo can't be made again in another size. Send a photo of the shape you want.",
         "len_3": "3 seconds · faster",
         "len_5": "5 seconds · slower",
@@ -59,11 +60,12 @@ TEXTS = {
         "video_check": "🎬 Это первый кадр вашего видео ({size}). Вы так это себе представляете?\n\n"
                        "Если нет, напишите, что изменить на фото.",
         "video_ok": "✅ Да, всё так",
-        "video_length": "⏱ Какой длины сделать видео?\n\n⚠️ Чем длиннее видео, тем дольше оно создаётся и тем "
-                        "больше расходует бесплатный дневной лимит.",
-        "video_size": "📐 Какой размер видео? ⭐ — обычный размер для {platform}.\nФото создаётся сразу в этом размере, ничего не обрезается.",
+        "video_length": "⏱ Какой длины сделать видео?\n\n⚠️ Чем длиннее видео, тем дольше оно создаётся: "
+                        "3 секунды — примерно 3–4 мин, 5 секунд — примерно 6–7 мин.",
+        "video_size": "📐 Какой размер? ⭐ — обычный размер для {platform}.\nФото создаётся сразу в этом размере, ничего не обрезается.",
         "sizes_hint": "📐 Нужен другой размер? Нажмите его ниже: я заново сделаю фото в этом размере.",
         "remaking": "заново делаю фото в новом размере…",
+        "upload_size": "📐 Какой размер? ⭐ — ближе всего к вашему фото, обрежется меньше всего.\nДругие размеры обрезают фото от центра.",
         "own_photo_size": "Ваше фото нельзя пересоздать в другом размере. Пришлите фото нужной формы.",
         "len_3": "3 секунды · быстрее",
         "len_5": "5 секунд · дольше",
@@ -97,11 +99,12 @@ TEXTS = {
         "video_check": "🎬 Bu videongizning birinchi kadri ({size}). Siz shunday tasavvur qilganmisiz?\n\n"
                        "Yo'q bo'lsa, rasmda nimani o'zgartirish kerakligini yozing.",
         "video_ok": "✅ Ha, shunday",
-        "video_length": "⏱ Video qancha davom etsin?\n\n⚠️ Video qancha uzun bo'lsa, shuncha uzoq tayyorlanadi va "
-                        "bepul kunlik limitdan ko'proq sarflaydi.",
-        "video_size": "📐 Video o'lchami qanday bo'lsin? ⭐ — {platform} uchun odatiy o'lcham.\nRasm darhol shu o'lchamda yaratiladi, hech narsa kesilmaydi.",
+        "video_length": "⏱ Video qancha davom etsin?\n\n⚠️ Video qancha uzun bo'lsa, shuncha uzoq tayyorlanadi: "
+                        "3 soniya — taxminan 3–4 daqiqa, 5 soniya — taxminan 6–7 daqiqa.",
+        "video_size": "📐 Qaysi o'lcham? ⭐ — {platform} uchun odatiy o'lcham.\nRasm darhol shu o'lchamda yaratiladi, hech narsa kesilmaydi.",
         "sizes_hint": "📐 Boshqa o'lcham kerakmi? Pastda bosing: rasmni shu o'lchamda qaytadan yarataman.",
         "remaking": "rasmni yangi o'lchamda qaytadan yaratyapman…",
+        "upload_size": "📐 Qaysi o'lcham? ⭐ — rasmingizga eng yaqin, eng kam qismi kesiladi.\nBoshqa o'lchamlar rasmni markazdan kesadi.",
         "own_photo_size": "O'z rasmingizni boshqa o'lchamda qayta yaratib bo'lmaydi. Kerakli shakldagi rasmni yuboring.",
         "len_3": "3 soniya · tezroq",
         "len_5": "5 soniya · sekinroq",

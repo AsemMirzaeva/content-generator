@@ -31,6 +31,8 @@ class Config:
     image_space: str = "Tongyi-MAI/Z-Image-Turbo"
     edit_space: str = "black-forest-labs/FLUX.1-Kontext-Dev"
     video_space: str = "zerogpu-aoti/wan2-2-fp8da-aoti-faster"  # photo -> short video (Wan 2.2)
+    # ComfyUI on this PC: videos are made on its GPU first. Empty = online Space only.
+    comfy_url: str = "http://127.0.0.1:8188"
     # Backup image generator (Cloudflare Workers AI), used when Hugging Face fails. Optional.
     cloudflare_account_id: str | None = None
     cloudflare_api_token: str | None = None
@@ -61,6 +63,7 @@ def load_config() -> Config:
         image_space=os.getenv("IMAGE_SPACE", Config.image_space),
         edit_space=os.getenv("EDIT_SPACE", Config.edit_space),
         video_space=os.getenv("VIDEO_SPACE", Config.video_space),
+        comfy_url=os.getenv("COMFY_URL", Config.comfy_url).strip().rstrip("/"),
         cloudflare_account_id=os.getenv("CLOUDFLARE_ACCOUNT_ID") or None,
         cloudflare_api_token=os.getenv("CLOUDFLARE_API_TOKEN") or None,
         allowed_user_ids=_int_set(os.getenv("ALLOWED_USER_IDS", "")),

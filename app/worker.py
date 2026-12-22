@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import subprocess
 from pathlib import Path
 
 from aiogram import Bot
@@ -10,7 +11,7 @@ from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarku
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from app import captions, conversation, image_gen, jobs, memory, menu, video_gen
+from app import captions, comfy, conversation, image_gen, jobs, memory, menu, video_gen
 from app.config import Config
 from app.presets import PRESETS, VIDEO_SIZES, Preset, resolution_of, size_label
 
@@ -34,9 +35,18 @@ async def _status(bot: Bot, job: dict, text: str) -> None:
         pass  # message unchanged or deleted; status updates are best effort
 
 
+def preview(path: Path) -> Path:
+    """A small JPEG copy for Telegram (a PNG is ~10x bigger and slow to upload); the PNG stays for the work."""
+    jpg = path.with_suffix(".preview.jpg")
+    if not jpg.exists():
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(path), "-q:v", "3", str(jpg)], check=True)
+    return jpg
+
+
 async def _send_photo(bot: Bot, chat_id: int, path: Path, label: str) -> None:
-    # Telegram compresses photos; the full-quality file is sent only when the user asks for it.
-    await bot.send_photo(chat_id, FSInputFile(path), caption=label)
+    # Telegram compresses photos anyway; the full-quality file is sent only when the user asks for it.
+    jpg = await asyncio.to_thread(preview, path)
+    await bot.send_photo(chat_id, FSInputFile(jpg), caption=label)
 
 
 REMAKE = "remake:"  # + a key of VIDEO_SIZES + ":" + the start of the photo's file name
@@ -52,7 +62,7 @@ def size_keyboard(language: str | None, image: Path, post: dict) -> InlineKeyboa
     sizes = [InlineKeyboardButton(text=f"{label} · {res.split(' ')[0].replace('x', '×')}" + (" ✓" if res == current else ""),
                                   callback_data=f"{REMAKE}{key}:{image.stem}"[:64])
              for key, (label, res) in VIDEO_SIZES.items()]
-    rows += [sizes[:2], sizes[2:]]
+    rows += [sizes[:3], sizes[3:]]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -81,10 +91,12 @@ def motion_prompt(post: dict | None, image: Path) -> str:
 
 async def make_video(bot: Bot, redis: Redis, cfg: Config, job: dict, preset: Preset) -> None:
     chat_id, image = job["chat_id"], Path(job["image_path"])
-    await _status(bot, job, f"🎬 {preset.label}: bringing your photo to life (usually about 1 min)…")
+    seconds = job.get("seconds", video_gen.SECONDS)
+    # On this PC's graphics card: ~3.5 min for 3 s, ~6 min for 5 s; the online Space takes about a minute.
+    wait = (f"usually {4 if seconds <= 3.5 else 7} min" if comfy.available(cfg) else "usually about 1 min")
+    await _status(bot, job, f"🎬 {preset.label}: bringing your photo to life ({wait})…")
     resolution = job.get("size") or preset.resolution  # the size the user chose, else the format's
-    path, ai = await asyncio.to_thread(video_gen.animate, cfg, image, job["motion"], resolution,
-                                       job.get("seconds", video_gen.SECONDS))
+    path, ai = await asyncio.to_thread(video_gen.animate, cfg, image, job["motion"], resolution, seconds)
     note = "" if ai else " · simple zoom (the AI video generator is busy, try again later for real motion)"
     w, h = video_gen.size(resolution)
     await bot.send_video(chat_id, FSInputFile(path), caption=f"{preset.label} · video{note}",
