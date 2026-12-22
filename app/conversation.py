@@ -83,6 +83,10 @@ async def wait_for_language(redis: Redis, chat_id: int) -> None:
     await redis.set(LANG_WAIT_KEY.format(chat_id=chat_id), "1", ex=KEEP_SECONDS)
 
 
+async def stop_waiting_for_language(redis: Redis, chat_id: int) -> None:
+    await redis.delete(LANG_WAIT_KEY.format(chat_id=chat_id))
+
+
 async def is_waiting_for_language(redis: Redis, chat_id: int) -> bool:
     return bool(await redis.exists(LANG_WAIT_KEY.format(chat_id=chat_id)))
 
@@ -98,6 +102,10 @@ async def save_upload(redis: Redis, chat_id: int, upload: dict[str, Any]) -> Non
 async def get_upload(redis: Redis, chat_id: int) -> dict[str, Any] | None:
     raw = await redis.get(UPLOAD_KEY.format(chat_id=chat_id))
     return json.loads(raw) if raw else None
+
+
+async def clear_upload(redis: Redis, chat_id: int) -> None:
+    await redis.delete(UPLOAD_KEY.format(chat_id=chat_id))
 
 
 # The size the user chose for the coming video post (a resolution of presets.VIDEO_SIZES).

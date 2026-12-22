@@ -93,7 +93,7 @@ async def make_video(bot: Bot, redis: Redis, cfg: Config, job: dict, preset: Pre
     chat_id, image = job["chat_id"], Path(job["image_path"])
     seconds = job.get("seconds", video_gen.SECONDS)
     # On this PC's graphics card: ~3.5 min for 3 s, ~6 min for 5 s; the online Space takes about a minute.
-    wait = (f"usually {4 if seconds <= 3.5 else 7} min" if comfy.available(cfg) else "usually about 1 min")
+    wait = (f"usually {3 if seconds <= 3.5 else 4} min" if comfy.available(cfg) else "usually about 1 min")
     await _status(bot, job, f"🎬 {preset.label}: bringing your photo to life ({wait})…")
     resolution = job.get("size") or preset.resolution  # the size the user chose, else the format's
     path, ai = await asyncio.to_thread(video_gen.animate, cfg, image, job["motion"], resolution, seconds)
@@ -206,20 +206,28 @@ def _friendly_error(exc: Exception) -> str:
     return "Something went wrong. Please try again."
 
 
-async def run_worker(bot: Bot, redis: Redis, cfg: Config) -> None:
-    log.info("Worker started")
+async def run_worker(bot: Bot, redis: Redis, cfg: Config, video: bool = False, name: str = "worker") -> None:
+    """One worker of a line: video=True takes videos (the graphics card), otherwise photos and edits."""
+    log.info("Worker started: %s", name)
     while True:
         try:
-            job = await jobs.dequeue(redis)
+            got = await jobs.dequeue(redis, video)
         except RedisError as exc:
             log.warning("Redis problem while waiting for jobs, retrying in 3 s: %s", exc)
             await asyncio.sleep(3)
             continue
-        if job is None:
+        if got is None:
+            continue
+        job, raw = got
+        if bool(job.get("video")) != video:  # a job from before the two lines: move it to its own line
+            await jobs.requeue(redis, job)
+            await jobs.done(redis, raw, video)
             continue
         try:
             await process(bot, redis, cfg, job)
         except asyncio.CancelledError:
+            # The bot is stopping in the middle of this job: it stays in the "working" list, and the next
+            # start puts it back in its line (jobs.recover), so a restart doesn't lose it.
             raise
         except Exception as exc:
             job["attempts"] = job.get("attempts", 0) + 1
@@ -230,3 +238,4 @@ async def run_worker(bot: Bot, redis: Redis, cfg: Config) -> None:
                 await jobs.requeue(redis, job)
             else:
                 await _status(bot, job, f"❌ {_friendly_error(exc)}")
+        await jobs.done(redis, raw, video)

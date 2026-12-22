@@ -22,7 +22,7 @@ TEXTS = {
                        "If not, write what to change in the photo.",
         "video_ok": "✅ Yes, it looks good",
         "video_length": "⏱ How long should the video be?\n\n⚠️ A longer video takes longer to make: "
-                        "about 3–4 min for 3 seconds, about 6–7 min for 5 seconds.",
+                        "about 2–3 min for 3 seconds, about 4 min for 5 seconds.",
         "video_size": "📐 Which size? ⭐ is the usual size for {platform}.\nThe photo is made in this size, so nothing is cut off.",
         "sizes_hint": "📐 Want another size? Tap it below: I'll make the photo again in that size.",
         "remaking": "making the photo again in the new size…",
@@ -61,7 +61,7 @@ TEXTS = {
                        "Если нет, напишите, что изменить на фото.",
         "video_ok": "✅ Да, всё так",
         "video_length": "⏱ Какой длины сделать видео?\n\n⚠️ Чем длиннее видео, тем дольше оно создаётся: "
-                        "3 секунды — примерно 3–4 мин, 5 секунд — примерно 6–7 мин.",
+                        "3 секунды — примерно 2–3 мин, 5 секунд — примерно 4 мин.",
         "video_size": "📐 Какой размер? ⭐ — обычный размер для {platform}.\nФото создаётся сразу в этом размере, ничего не обрезается.",
         "sizes_hint": "📐 Нужен другой размер? Нажмите его ниже: я заново сделаю фото в этом размере.",
         "remaking": "заново делаю фото в новом размере…",
@@ -100,7 +100,7 @@ TEXTS = {
                        "Yo'q bo'lsa, rasmda nimani o'zgartirish kerakligini yozing.",
         "video_ok": "✅ Ha, shunday",
         "video_length": "⏱ Video qancha davom etsin?\n\n⚠️ Video qancha uzun bo'lsa, shuncha uzoq tayyorlanadi: "
-                        "3 soniya — taxminan 3–4 daqiqa, 5 soniya — taxminan 6–7 daqiqa.",
+                        "3 soniya — taxminan 2–3 daqiqa, 5 soniya — taxminan 4 daqiqa.",
         "video_size": "📐 Qaysi o'lcham? ⭐ — {platform} uchun odatiy o'lcham.\nRasm darhol shu o'lchamda yaratiladi, hech narsa kesilmaydi.",
         "sizes_hint": "📐 Boshqa o'lcham kerakmi? Pastda bosing: rasmni shu o'lchamda qaytadan yarataman.",
         "remaking": "rasmni yangi o'lchamda qaytadan yaratyapman…",
@@ -172,7 +172,7 @@ def wizard(language: str | None) -> dict:
     return WIZARD.get(language or "", WIZARD["English"])
 
 
-def text(language: str | None, key: str, **values: str) -> str:
+def text(language: str | None, key: str, /, **values: str) -> str:
     """One of the bot's texts in the chosen language; English for languages without a translation."""
     return TEXTS.get(language or "", TEXTS["English"])[key].format(**values)
 

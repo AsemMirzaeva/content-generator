@@ -1,7 +1,7 @@
 """The local GPU: ComfyUI on this PC (RTX 5060 Ti 16 GB) makes the videos.
 
-The workflow is the one measured in C:\\AI\\benchmark (see CLAUDE.md): Wan 2.2 takes about 6 min for a 5 s
-video and about 3.5 min for 3 s. It needs most of the 16 GB, so the worker runs one job at a time (it is a
+The workflow is the one measured in C:\\AI\\benchmark (see CLAUDE.md): Wan 2.2 14B FP8 takes about 2 min for
+a 3 s video. It needs most of the 16 GB, so the worker runs one job at a time (it is a
 single loop), and Ollama's model is unloaded from VRAM before each job. When ComfyUI isn't running, the
 video falls back to the online Space, then to an FFmpeg zoom.
 """
@@ -104,15 +104,19 @@ def video_size(width: int, height: int) -> tuple[int, int]:
 
 
 def video(image_name: str, prompt: str, width: int, height: int, seconds: float, prefix: str) -> dict:
-    """Wan 2.2 image-to-video 14B (GGUF Q5_K_M) with the 4+4 step Lightning LoRAs, 16 fps."""
+    """Wan 2.2 image-to-video 14B (FP8) with the 4+4 step Lightning LoRAs, 16 fps. FP8 uses the card's FP8
+    hardware: a 3 s video took 130 s instead of 211 s with the GGUF Q5 version, same quality
+    (C:\\AI\\benchmark\\results_fast.md)."""
     frames = int(round(seconds * 16)) // 4 * 4 + 1  # Wan needs 4n+1 frames: 5 s -> 81
     neg = ("blurry, low quality, distorted, static, watermark, text, extra hands, extra fingers, "
            "morphing, deforming, melting, shape changing, flapping wings, bending metal, objects merging")
     ks = {"steps": 8, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple",
           "noise_seed": random.randint(1, 2**31)}
     return {
-        "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": "Wan2.2-I2V-A14B-HighNoise-Q5_K_M.gguf"}},
-        "2": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": "Wan2.2-I2V-A14B-LowNoise-Q5_K_M.gguf"}},
+        "1": {"class_type": "UNETLoader", "inputs": {
+            "unet_name": "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors", "weight_dtype": "default"}},
+        "2": {"class_type": "UNETLoader", "inputs": {
+            "unet_name": "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors", "weight_dtype": "default"}},
         "3": {"class_type": "LoraLoaderModelOnly", "inputs": {
             "model": ["1", 0], "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors", "strength_model": 1.0}},
         "4": {"class_type": "LoraLoaderModelOnly", "inputs": {

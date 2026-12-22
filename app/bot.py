@@ -290,6 +290,35 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         await message.answer(WELCOME_LINE, reply_markup=menu.keyboard(language, has_history))
         await message.answer(GREETING, reply_markup=_languages_keyboard())
 
+    async def fresh_start(chat_id: int) -> None:
+        """Everything from scratch (a new photo, New post, /new): the talk, the button questions, the chosen
+        size, a waiting photo, and the current post are forgotten. Past posts stay in History; preferences stay."""
+        await conversation.reset(redis, chat_id)
+        await conversation.clear_video_choice(redis, chat_id)
+        await conversation.clear_upload(redis, chat_id)
+        await conversation.set_size(redis, chat_id, None)
+        await memory.clear_last(redis, chat_id)
+        await conversation.stop_waiting_for_language(redis, chat_id)  # a typed message is no language name
+
+    async def adopt_upload(chat_id: int) -> None:
+        """The user sent a photo and then typed instead of tapping the buttons: the photo becomes the current
+        post (its own shape), so what they typed is about THIS photo."""
+        upload = await conversation.get_upload(redis, chat_id)
+        if not upload or not Path(upload["raw"]).exists():
+            return
+        raw = Path(upload["raw"])
+        language = await conversation.get_language(redis, chat_id)
+        preset = PRESETS["ig_post"]
+        resolution = nearest_size(*await asyncio.to_thread(image_gen.image_size, raw))
+        path = await asyncio.to_thread(image_gen.prepare_upload, cfg, raw, resolution, preset.key)
+        await memory.save_last(redis, chat_id, {
+            "id": path.stem, "idea": "the user's own photo", "preset": preset.key, "image_prompt": "",
+            "caption": "", "image_path": str(path), "uploaded": True, "resolution": resolution, "fresh": True,
+            "description": await assistant.describe_photo(cfg, path),  # the chat AI can't see the photo
+            "brief": [{"key": "format", "label": menu.text(language, "format"), "value": preset.label}]})
+        await conversation.clear_upload(redis, chat_id)  # its platform buttons stop working
+        log.info("Chat %s typed after sending a photo: working on %s", chat_id, path.name)
+
     @router.message(Command("new"))
     async def new(message: Message) -> None:
         """New post: forget the current talk and ask straight away what they want to post."""
@@ -297,7 +326,7 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
             await message.answer(f"Sorry, this bot is private. Your ID: {message.from_user.id}")
             return
         chat_id = message.chat.id
-        await conversation.reset(redis, chat_id)
+        await fresh_start(chat_id)
         language = await conversation.get_language(redis, chat_id)
         if not language:  # never chose one: ask first
             await start(message)
@@ -512,7 +541,7 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
             photo = doc
         raw = cfg.output_dir / f"upload_{chat_id}_{photo.file_unique_id}{suffix}"
         await bot.download(photo, destination=raw)
-        await conversation.clear_wizard(redis, chat_id)
+        await fresh_start(chat_id)  # a new photo: everything starts from scratch, about this photo
         language = await conversation.get_language(redis, chat_id)
         kb = InlineKeyboardBuilder()
         for code, button in PLATFORM_BUTTONS.items():
@@ -576,7 +605,8 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         # videos work as usual.
         path = await asyncio.to_thread(image_gen.prepare_upload, cfg, raw, resolution, preset.key)
         post = {"id": path.stem, "idea": "the user's own photo", "preset": preset.key, "image_prompt": "",
-                "caption": "", "image_path": str(path), "uploaded": True, "resolution": resolution,
+                "caption": "", "image_path": str(path), "uploaded": True, "resolution": resolution, "fresh": True,
+                "description": await assistant.describe_photo(cfg, path),
                 "brief": [{"key": "format", "label": menu.text(language, "format"), "value": preset.label}]}
         await conversation.reset(redis, chat_id)
 
@@ -669,6 +699,11 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         if pressed == "history":
             await show_history(message)
             return
+        words = message.text.split()
+        if await conversation.is_waiting_for_language(redis, message.chat.id) and len(words) > 3 \
+                and await conversation.get_language(redis, message.chat.id):
+            # A sentence, not a language name, and they already have a language: it's a normal message.
+            await conversation.stop_waiting_for_language(redis, message.chat.id)
         if await conversation.is_waiting_for_language(redis, message.chat.id):
             # After /start, a typed message is the name of their language (one that has no button).
             language = message.text.strip()[:MAX_LANGUAGE_NAME]
@@ -679,6 +714,7 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         # Typing takes over from the button questions: the AI answers, and old buttons stop working.
         await conversation.clear_wizard(redis, message.chat.id)
         await conversation.clear_video_choice(redis, message.chat.id)
+        await adopt_upload(message.chat.id)  # a photo was just sent: what they typed is about it
         await handle(message.chat.id, message.text, message)
 
     @router.callback_query(F.data.startswith(VIDEO_YES))

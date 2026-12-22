@@ -57,11 +57,13 @@ class PostPlan:
 
 # Keep the model in memory between messages: loading it again takes ~20 s on an 8 GB Mac.
 KEEP_ALIVE = "30m"
+# On the processor (in normal RAM): the graphics card is kept free for the videos.
+ON_CPU = {"num_gpu": 0}
 
 
 async def warm_up(cfg: Config) -> None:
     """Load the model at startup, so the first message gets a quick reply."""
-    payload = {"model": cfg.ollama_model, "keep_alive": KEEP_ALIVE}
+    payload = {"model": cfg.ollama_model, "keep_alive": KEEP_ALIVE, "options": ON_CPU}
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
             async with session.post(f"{cfg.ollama_url}/api/generate", json=payload) as resp:
@@ -76,7 +78,7 @@ async def _ask_json(cfg: Config, prompt: str, schema: dict[str, Any] | str, temp
         "model": cfg.ollama_model,
         "stream": False,
         "format": schema,
-        "options": {"temperature": temperature},
+        "options": {"temperature": temperature, **ON_CPU},
         "keep_alive": KEEP_ALIVE,
         "messages": [{"role": "user", "content": prompt}],
     }

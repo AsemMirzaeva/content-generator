@@ -116,7 +116,7 @@ asks for a video before the post exists, say the photo comes first and the video
 After the photo of a video format is made, the bot shows it as the video's FIRST FRAME and asks whether \
 this is how the user sees it. NEVER make the video right after that confirmation. The steps are:
 1. if they confirm the frame ("yes", "good"), ask how long the video should be: options "3 seconds · faster" \
-and "5 seconds · slower", and WARN that a longer video takes longer to make and uses more of the free daily limit;
+and "5 seconds · slower", and WARN that a longer video takes longer to make (about 2-3 min for 3 seconds, about 4 min for 5 seconds);
 2. after the length, ask whether they'd like to add anything (for example how things should move), with the \
 single option "🎬 Create video";
 3. only when they tap or say create (or say "no, nothing" after step 2), set action "video": \
@@ -124,6 +124,13 @@ video_prompt = one ENGLISH sentence on what moves and how, fitting THIS photo (s
 planned motion if it has one), including any motion the user asked for; video_seconds = the chosen length (3 or 5).
 If they want something in the photo changed at any point, use action "edit" as usual; the bot then shows the \
 new frame and asks again. If they ask for a video of the last photo at another time, start at step 1.
+FIXING A VIDEO: when LAST POST says a video was already made and the user complains about the VIDEO or its \
+motion ("the water looks wrong", "it moves weird", "fix the video", "make it slower"), do NOT use "edit" (that \
+changes the photo, not the video). Set action "video" right away (no questions again): video_prompt = a NEW \
+English description of the motion that fixes what they said, naming the real things in the photo and how they \
+realistically move (e.g. "the waterfall streams down naturally over the rocks, the rocks stay still and dry"); \
+video_seconds = the length used before (3 if unknown); reply that you're remaking the video. Use "edit" only if \
+they clearly want the PHOTO itself changed (colors, objects, background).
 A video is 3-5 seconds made from the photo: things in it move, but no new scenes, no text and no sound.
 The bot can't make several photos in one post, or text inside the image. Say so if asked.
 
@@ -216,6 +223,22 @@ def _instructions(last: dict[str, Any] | None, prefs: list[dict[str, str]], lang
     if not last:
         return text + "\n\nLAST POST: none yet."
     preset = PRESETS.get(last.get("preset", ""))
+    if last.get("uploaded") and last.get("fresh"):
+        # The user has just sent this photo: the whole conversation is about it.
+        return (
+            text + "\n\nTHE USER JUST SENT THEIR OWN PHOTO, and everything they say now is about THIS photo:\n"
+            f"- what is in it: {last.get('description') or 'unknown (ask them briefly if you need to know)'}\n"
+            "- NEVER plan or create a new photo (no action \"create\", no questions about what a new photo should "
+            "show) unless they clearly ask for a completely new, different picture.\n"
+            "- They want it to move / come to life / a video (e.g. 'the beetle flies and lands on the leaf') -> "
+            "follow the VIDEO steps from step 1 (length, then anything to add, then action \"video\" with a "
+            "video_prompt that names the real things in THIS photo and how they move).\n"
+            "- They want something in it changed (colors, objects, background) -> action \"edit\".\n"
+            "- They want a caption -> action \"edit\" with edit_target \"caption\" and the caption in new_caption.\n"
+            "- Never say you made this photo."
+            + ("\n- video: already made from this photo; if they complain about it, remake it (FIXING A VIDEO)"
+               if last.get("video_path") else "")
+        )
     return (
         text + "\n\nLAST POST (already sent; only if the user refers to it):\n"
         f"- format: {preset.label if preset else last.get('preset')}\n"
@@ -279,7 +302,10 @@ async def _gemini_once(cfg: Config, payload: dict[str, Any]) -> dict[str, Any]:
             raise RuntimeError(f"Gemini HTTP {resp.status}: {(await resp.text())[:300]}")
         data = await resp.json()
     parts = data["candidates"][0]["content"]["parts"]
-    return json.loads("".join(p.get("text", "") for p in parts if not p.get("thought")))
+    answer = json.loads("".join(p.get("text", "") for p in parts if not p.get("thought")))
+    if isinstance(answer, list):  # sometimes Gemini wraps the object in a list
+        answer = answer[0] if answer and isinstance(answer[0], dict) else {}
+    return answer
 
 
 async def _gemini(cfg: Config, system: str, history: list[dict[str, str]]) -> dict[str, Any]:
@@ -310,6 +336,9 @@ async def _gemini(cfg: Config, system: str, history: list[dict[str, str]]) -> di
             task.cancel()
 
 
+# The local model runs on the processor: the graphics card is for the videos, and a model loaded there during
+# a video pushed the video model out of the card's memory (one step took 44 minutes instead of 25 seconds).
+ON_CPU = {"num_gpu": 0}
 OLLAMA_CLOUD_TIMEOUT = 60  # seconds; after that the local model answers instead
 
 
@@ -319,7 +348,7 @@ async def _ollama(cfg: Config, system: str, history: list[dict[str, str]], tempe
         "model": cfg.ollama_cloud_model if cloud else cfg.ollama_model,
         "stream": False,
         "format": "json",  # a strict schema makes the small model leave fields empty
-        "options": {"temperature": temperature},
+        "options": {"temperature": temperature, **({} if cloud else ON_CPU)},
         # The cloud model gets the whole conversation; the small local one only the recent part,
         # because it is slow and has a short memory (4096 tokens).
         "messages": [{"role": "system", "content": system}]
@@ -362,7 +391,7 @@ async def caption_for_photo(cfg: Config, image: Path, format_label: str, languag
         except Exception as exc:
             log.warning("Gemini couldn't caption the photo, using the local AI: %r", exc)
     payload = {"model": cfg.ollama_model, "stream": False, "format": "json", "keep_alive": "30m",
-               "messages": [{"role": "user", "content": prompt, "images": [data]}]}
+               "messages": [{"role": "user", "content": prompt, "images": [data]}], "options": ON_CPU}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=240)) as session:
         async with session.post(f"{cfg.ollama_url}/api/chat", json=payload) as resp:
             resp.raise_for_status()
@@ -397,7 +426,7 @@ async def motion_for_photo(cfg: Config, image: Path) -> str:
     if not raw:
         try:
             payload = {"model": cfg.ollama_model, "stream": False, "format": "json", "keep_alive": 0,
-                       "messages": [{"role": "user", "content": PHOTO_MOTION, "images": [data]}]}
+                       "messages": [{"role": "user", "content": PHOTO_MOTION, "images": [data]}], "options": ON_CPU}
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
                 async with session.post(f"{cfg.ollama_url}/api/chat", json=payload) as resp:
                     resp.raise_for_status()
@@ -408,6 +437,39 @@ async def motion_for_photo(cfg: Config, image: Path) -> str:
     description = str(raw.get("description") or "").strip().rstrip(".")
     motion = str(raw.get("motion") or "").strip()
     return f"{description}. {motion}".strip(". ") if motion else ""
+
+
+PHOTO_DESCRIBE = """\
+Describe this photo for an assistant that cannot see it. Answer with JSON only:
+{"description": "two ENGLISH sentences: the main subject (exactly what it is, e.g. 'a red ladybug'), what it is \
+doing, the setting, colors, light and mood"}"""
+
+
+async def describe_photo(cfg: Config, image: Path) -> str:
+    """What is in a photo the user sent, in English (Gemini, else the local gemma3; both can see images), so the
+    assistant can talk about it. Returns "" if no AI answers."""
+    data = base64.b64encode(image.read_bytes()).decode()
+    mime = "image/png" if image.suffix.lower() == ".png" else "image/jpeg"
+    if cfg.gemini_api_key and _gemini_slot(cfg):
+        try:
+            raw = await _gemini_once(cfg, {
+                "contents": [{"role": "user", "parts": [{"inline_data": {"mime_type": mime, "data": data}},
+                                                        {"text": PHOTO_DESCRIBE}]}],
+                "generationConfig": {"responseMimeType": "application/json"},
+            })
+            return str(raw.get("description") or "").strip()
+        except Exception as exc:
+            log.warning("Gemini couldn't describe the photo, using the local AI: %r", exc)
+    try:
+        payload = {"model": cfg.ollama_model, "stream": False, "format": "json", "keep_alive": "30m",
+                   "messages": [{"role": "user", "content": PHOTO_DESCRIBE, "images": [data]}], "options": ON_CPU}
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
+            async with session.post(f"{cfg.ollama_url}/api/chat", json=payload) as resp:
+                resp.raise_for_status()
+                return str(json.loads((await resp.json())["message"]["content"]).get("description") or "").strip()
+    except Exception as exc:
+        log.warning("No AI could describe the photo: %r", exc)
+        return ""
 
 
 def _clean_photo_caption(raw: dict[str, Any]) -> dict[str, Any]:

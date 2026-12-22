@@ -29,6 +29,11 @@ async def save_last(redis: Redis, chat_id: int, post: dict[str, Any]) -> None:
     await redis.set(POSTS_KEY.format(chat_id=chat_id), json.dumps(posts[:MAX_POSTS]), ex=POSTS_KEEP_SECONDS)
 
 
+async def clear_last(redis: Redis, chat_id: int) -> None:
+    """Start from scratch: no post is "the current one" any more (it stays in the history)."""
+    await redis.delete(KEY.format(chat_id=chat_id))
+
+
 async def get_last(redis: Redis, chat_id: int) -> dict[str, Any] | None:
     raw = await redis.get(KEY.format(chat_id=chat_id))
     return json.loads(raw) if raw else None

@@ -5,7 +5,7 @@ The full user-facing description, setup steps and file table are in `README.md`.
 
 ## How it fits together
 
-- `main.py` starts the aiogram bot and the background worker in one process.
+- `main.py` starts the aiogram bot and the background workers in one process: 1 video worker (the GPU makes one video at a time) and `PHOTO_WORKERS` (2) for photos and edits, on separate Redis lists (`app/jobs.py`).
 - The bot talks with the user through Gemini (`app/assistant.py`). It creates nothing until the user confirms. Order: Gemini for the first `GEMINI_RPM_BUDGET` (12) requests in any 60 s (free tier: 15 RPM, 250K TPM), then the Ollama cloud model `OLLAMA_CLOUD_MODEL` (also when Gemini fails), then local Ollama `gemma3:4b`. The counter is in memory, so it assumes one bot process.
 - Jobs go through a Redis queue (`app/jobs.py`), and `app/worker.py` processes them:
   - new photos: Z-Image Turbo on a Hugging Face ZeroGPU Space
@@ -36,6 +36,7 @@ The full user-facing description, setup steps and file table are in `README.md`.
   - edit (FLUX.1 Kontext FP8, 20 steps): about 58 s
   - video 480×832, 81 frames = 5 s at 16 fps (Wan 2.2 I2V 14B Q5_K_M, 4+4 Lightning steps): about 350 s (400 s with loading); NVENC MP4 encode under 1 s
   - peak VRAM 13.4–15.7 GB of 16.3 for every model, so only one GPU job at a time, and Ollama must not hold VRAM during jobs
+- Faster video test (23 Dec 2026, `C:\AI\benchmark\bench_fast.py`, results in `results_fast.md`), 3 s at 480x832, first run with loading: 14B GGUF Q5 211 s, **14B FP8 130 s (same quality, now used by the bot)**, 5B fp16 480x864 110 s (less motion), 5B at 704x1280 281 s. Ollama now runs on the CPU (`num_gpu: 0`): loaded on the GPU during a video it pushed Wan out of VRAM (one step took 44 min).
 - Videos are connected (22 Dec 2026): `app/comfy.py` runs Wan 2.2 on ComfyUI first when it answers on `COMFY_URL` (default http://127.0.0.1:8188, checked every 30 s), then the HF Space, then the FFmpeg zoom. `start.bat` starts ComfyUI minimized. Ollama's model is unloaded before each GPU job. Photos and edits still use the online services.
 - Installed but not used by the bot: HunyuanVideo-Foley sound effects (ComfyUI add-on `ComfyUI-HunyuanVideo-Foley`, FP8 models in `models\foley`, test `C:\AI\benchmark\bench_foley.py`: 5 s clip in 67.5 s with models loaded, 169 s with loading, peak 7.9 GB VRAM). License: Tencent Hunyuan Community (not EU/UK/South Korea).
 

@@ -13,7 +13,7 @@ Then you write what to change, and it edits **that same photo** instead of makin
 - **Edits that keep the photo:** [FLUX.1 Kontext](https://huggingface.co/spaces/black-forest-labs/FLUX.1-Kontext-Dev) changes only what you ask, e.g. "make the cup red" or "remove the girl". Each edit builds on the latest version. Caption changes are rewritten by Gemini.
 - **Captions and hashtags** in your language, styled for each platform.
 - **Backups that stay under the free limit:** the bot counts its Gemini requests and sends at most 12 a minute (the free tier allows 15). From the 13th, or when Gemini fails, an [Ollama](https://ollama.com) cloud model (`gemma4:31b-cloud`, needs `ollama signin`) answers instead. If that isn't set up or fails too, for example with no internet, the local AI (Ollama with `gemma3:4b`) holds the same conversation, less well.
-- **Job queue:** Redis keeps requests in line, and the bot shows status updates while it works.
+- **Job queues:** Redis keeps requests in two lines: videos (this PC's graphics card, one at a time) and photos and edits (online services, two at a time), so a photo never waits behind a video. The bot shows status updates while it works.
 - **Full quality on request:** photos are sent compressed. Write "send full quality" to get the original file.
 - **Language choice:** `/start` greets the user and offers Русский, English and O'zbekcha as buttons; any other language can be typed. The bot remembers it (180 days) and the assistant always answers in it.
 - **Buttons under the message box**, in one row: 🆕 New post, 🌐 Language, and 🕘 History once you've made a post. The same items, plus Preferences and Help, are in the **Menu button** next to the message box: 🆕 New post, 🕘 History, 🌐 Language, ⭐ Preferences and ❓ Help, in the user's Telegram language (English, Russian or Uzbek).
@@ -129,7 +129,8 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 
 | File | Purpose |
 |---|---|
-| `main.py` | Starts the bot and the worker |
+| `ARCHITECTURE.md` | Full architecture: components, workflow diagrams, data, fallbacks |
+| `main.py` | Starts the bot and the workers (1 for videos, 2 for photos and edits) |
 | `app/config.py` | Settings from `.env` |
 | `app/presets.py` | The six formats and their sizes |
 | `app/bot.py` | Telegram messages, buttons, the 📋 choices list, commands |
@@ -139,7 +140,7 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 | `app/comfy.py` | The local GPU: ComfyUI client and the Wan 2.2 video workflow |
 | `app/image_gen.py` | Z-Image Turbo (new photos) and FLUX.1 Kontext (edits); FLUX.1 schnell on Cloudflare as the backup |
 | `app/worker.py` | Processes queued jobs: new posts and edits |
-| `app/jobs.py` | Redis job queue |
+| `app/jobs.py` | Redis job queues: one line for videos, one for photos and edits |
 | `app/memory.py` | Remembers each chat's last post |
 
 ## Limitations
@@ -161,5 +162,5 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 - [ ] Kaggle as a batch lane for heavy jobs
 - [ ] Personal Flux LoRA (your face or brand style)
 - [ ] Voice-over (F5-TTS / XTTS) and subtitles (Whisper)
-- [x] Reels and Shorts videos from the photo: Wan 2.2 on this PC's graphics card through ComfyUI (about 3.5 min for 3 s, 6 min for 5 s), then the Hugging Face Space, then an FFmpeg zoom. New post asks the size with buttons, for photos and videos (1:1, 16:9, 4:3, 9:16 or 3:4), and the photo is generated in that size, so nothing is cut. Under the first frame, size buttons make the photo again in another size. Uploaded photos keep their own shape (nearest generator size). Then the bot asks the length (3 or 5 seconds, with a warning about time and the free limit and the video size), then asks if anything should be added; the video starts only after 🎬 Create video.
+- [x] Reels and Shorts videos from the photo: Wan 2.2 on this PC's graphics card through ComfyUI (Wan 2.2 14B FP8: about 2.5 min for a 3 s video), then the Hugging Face Space, then an FFmpeg zoom. New post asks the size with buttons, for photos and videos (1:1, 16:9, 4:3, 9:16 or 3:4), and the photo is generated in that size, so nothing is cut. Under the first frame, size buttons make the photo again in another size. Uploaded photos keep their own shape (nearest generator size). Then the bot asks the length (3 or 5 seconds, with a warning about time and the free limit and the video size), then asks if anything should be added; the video starts only after 🎬 Create video.
 - [ ] Talking avatar from a photo (LivePortrait)

@@ -12,10 +12,12 @@ from aiogram.types import MenuButtonCommands
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
-from app import assistant, captions, menu
+from app import assistant, captions, jobs, menu
 from app.bot import build_router
 from app.config import load_config
 from app.worker import run_worker
+
+PHOTO_WORKERS = 2  # photos and edits made at the same time
 
 
 def _report_worker_exit(task: asyncio.Task) -> None:
@@ -51,12 +53,20 @@ async def main() -> None:
     except Exception as exc:
         logging.warning("Couldn't set the command menu: %s", exc)
 
-    worker = asyncio.create_task(run_worker(bot, redis, cfg))
-    worker.add_done_callback(_report_worker_exit)
+    # Two lines: one video worker (the graphics card makes one video at a time) and PHOTO_WORKERS for photos
+    # and edits (online services), so a photo never waits behind a 4-minute video.
+    if recovered := await jobs.recover(redis):  # jobs cut off when the bot last stopped
+        logging.info("Put %s unfinished job(s) back in the line", recovered)
+    workers = [asyncio.create_task(run_worker(bot, redis, cfg, video=True, name="videos"))]
+    workers += [asyncio.create_task(run_worker(bot, redis, cfg, video=False, name=f"photos {n + 1}"))
+                for n in range(PHOTO_WORKERS)]
+    for worker in workers:
+        worker.add_done_callback(_report_worker_exit)
     try:
         await dp.start_polling(bot)
     finally:
-        worker.cancel()
+        for worker in workers:
+            worker.cancel()
         warm_up.cancel()
         await redis.aclose()
         await bot.session.close()
