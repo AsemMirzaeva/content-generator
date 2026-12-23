@@ -21,6 +21,7 @@ Then you write what to change, and it edits **that same photo** instead of makin
 - **Commands:** `/start` welcome and language choice, `/new` starts over, `/preferences` shows saved preferences, `/language` changes the language, `/help` explains the bot.
 
 - **Videos on this PC's graphics card:** Wan 2.2 runs in ComfyUI on the local GPU (`start.bat` starts it); the online Space is the backup when ComfyUI isn't running.
+- **Storyboard videos, 3–30 seconds:** start from New post → Video → size, from your own photo (Make a video: it becomes the first frame), or just type «a 15 second video of…». You describe the video once and pick the length (3, 5, 10 or 30 s, or type any number up to 30). The AI splits it into shots (3 s each; leftover seconds go to the last shots: 10 s = 3 + 3 + 4) and one frame is drawn per shot. You approve them all, or edit or redraw one; no video is made before that. Then each clip is made from its own approved frame, and the video in the chat grows after every clip (3 s → 6 s → … → 30 s). ❌ Stop pauses (finished clips are kept): then ✏️ Edit a clip, ▶️ Continue or 🗑 Cancel. At the end: 🔄 Redo a clip (old versions are kept and can be picked again) or ✅ Finish, which sends the caption and saves the video to History.
 
 ## Formats
 
@@ -140,6 +141,9 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 | `app/comfy.py` | The local GPU: ComfyUI client and the Wan 2.2 video workflow |
 | `app/image_gen.py` | Z-Image Turbo (new photos) and FLUX.1 Kontext (edits); FLUX.1 schnell on Cloudflare as the backup |
 | `app/worker.py` | Processes queued jobs: new posts and edits |
+| `app/project.py` | Storyboard videos: project state in Redis, length splitting, joining clips, texts |
+| `app/project_worker.py` | Storyboard videos: planning shots, drawing keyframes, making each clip, the video's buttons |
+| `app/project_bot.py` | Storyboard videos: description, length, Stop / Continue / Cancel, editing and redoing clips |
 | `app/jobs.py` | Redis job queues: one line for videos, one for photos and edits |
 | `app/memory.py` | Remembers each chat's last post |
 
@@ -148,7 +152,7 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 - **Gemini free tier:** limited requests per day (reset at midnight Pacific time); each message to the bot is one request. On the free tier, Google may use the content to improve its products. When the limit is reached, the local AI takes over until the reset.
 - **Small local AI (fallback):** `gemma3:4b` fits in 8 GB of RAM but holds the conversation much less well than Gemini, and its Uzbek is weak.
 - **Free GPU quota:** Hugging Face ZeroGPU has daily limits. Edits use more quota than new photos. With Cloudflare set up, photos switch to it automatically (about 100 free a day, reset at 00:00 UTC). Cloudflare can't edit photos, so an edit there makes a new photo with the change.
-- **Speed:** new photos take ~20–60 s and edits ~30–90 s; each reply in the conversation takes a few seconds.
+- **Speed:** new photos take ~20–60 s and edits ~30–90 s; each reply in the conversation takes a few seconds. A storyboard video takes about 2–3 min per 3 seconds on the graphics card (30 s ≈ 25 min), and other users' videos take turns with its clips.
 - **Runs on your computer:** the bot only works while `main.py` is running and the computer is online.
 - **Licenses:** FLUX.1 Kontext dev is for **non-commercial use only**. Check each model's license before any commercial use.
 
@@ -163,4 +167,6 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 - [ ] Personal Flux LoRA (your face or brand style)
 - [ ] Voice-over (F5-TTS / XTTS) and subtitles (Whisper)
 - [x] Reels and Shorts videos from the photo: Wan 2.2 on this PC's graphics card through ComfyUI (Wan 2.2 14B FP8: about 2.5 min for a 3 s video), then the Hugging Face Space, then an FFmpeg zoom. New post asks the size with buttons, for photos and videos (1:1, 16:9, 4:3, 9:16 or 3:4), and the photo is generated in that size, so nothing is cut. Under the first frame, size buttons make the photo again in another size. Uploaded photos keep their own shape (nearest generator size). Then the bot asks the length (3 or 5 seconds, with a warning about time and the free limit and the video size), then asks if anything should be added; the video starts only after 🎬 Create video.
+- [x] Storyboard videos up to 30 s: keyframes approved first, clip by clip on the graphics card, Stop / Continue / Edit / Redo
+- [ ] Music and subtitles after ✅ Finish
 - [ ] Talking avatar from a photo (LivePortrait)

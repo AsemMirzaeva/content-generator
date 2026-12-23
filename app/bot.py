@@ -4,6 +4,7 @@ only then is a post (or an edit) queued for the worker.
 
 import asyncio
 import logging
+import re
 import time
 from pathlib import Path
 
@@ -15,8 +16,9 @@ from aiogram.utils.chat_action import ChatActionSender
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from redis.asyncio import Redis
 
-from app import assistant, conversation, image_gen, jobs, memory, menu
+from app import assistant, conversation, image_gen, jobs, memory, menu, project
 from app.config import Config
+from app.project_bot import ProjectBot
 from app.presets import (CHOICES, PLATFORM_BUTTONS, PRESETS, VIDEO_SIZES, nearest_size, resolution_of,
                          size_label)
 from app.worker import REMAKE, VIDEO_NO, preview, VIDEO_OFFER, VIDEO_YES, _offer_video, motion_prompt, size_keyboard
@@ -88,6 +90,26 @@ def _options_keyboard(options: list[str]) -> InlineKeyboardMarkup | None:
     return kb.as_markup()
 
 
+SECONDS_SAID = re.compile(r"(\d{1,3})\s*-?\s*(?:s\b|sec|second|сек|с\b|soniya|sekund)", re.IGNORECASE)
+
+
+def _seconds_said(history: list[dict[str, str]]) -> int:
+    """A video length the user typed in this conversation ("10 seconds", "15 сек", "20 soniya"), newest first."""
+    for m in reversed(history):
+        if m["role"] == "user" and (found := SECONDS_SAID.findall(m["text"])):
+            return int(found[-1])
+    return 0
+
+
+def _video_preset(*keys: str) -> str:
+    """The video format of the first given format's platform (Instagram post -> Reel); Instagram Reel if none."""
+    for key in keys:
+        preset = PRESETS.get(key or "")
+        if preset:
+            return next(video for photo, video in CHOICES.values() if preset.key in (photo, video))
+    return "ig_reel"
+
+
 def _languages_keyboard() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for code, (button, _) in LANGUAGES.items():
@@ -109,6 +131,8 @@ def _idea(history: list[dict[str, str]]) -> str:
 
 def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
     router = Router()
+    videos = ProjectBot(bot, redis, cfg)  # storyboard videos: their buttons, and typed answers they wait for
+    router.include_router(videos.router)
 
     def allowed(user_id: int | None) -> bool:
         return not cfg.allowed_user_ids or user_id in cfg.allowed_user_ids
@@ -184,6 +208,25 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         log.info("Queued a video for chat %s from %s", chat_id, image.name)
         return "[Making the video now; it will be sent to the user.]"
 
+    async def start_video(chat_id: int, language: str | None, turn: dict, last: dict | None, text: str) -> str:
+        """The assistant decided on a video: a storyboard project starts (from the last photo, if it's about it)."""
+        image = Path((last or {}).get("image_path") or "")
+        from_photo = bool(turn["use_photo"] and last and last.get("image_path") and image.exists())
+        brief = await conversation.get_brief(redis, chat_id)
+        format_from_brief = next((p.key for p in PRESETS.values() for b in brief
+                                  if b["key"] == "format" and b["value"] == p.label), "")
+        preset_key = _video_preset(turn["format"], last["preset"] if from_photo else "", format_from_brief)
+        if from_photo:
+            resolution = resolution_of(last)
+            photo = last.get("description") or last.get("image_prompt", "").split(" | edited:")[0]
+        else:
+            resolution = await conversation.get_size(redis, chat_id) or PRESETS[preset_key].resolution
+            photo = ""
+        await videos.start(chat_id, language, preset_key, resolution, idea=turn["video_idea"] or text,
+                           first_frame=str(image) if from_photo else "", photo=photo,
+                           seconds=turn["story_seconds"])
+        return "[Started the video: the bot now asks the length and shows one frame per shot to approve.]"
+
     async def handle(chat_id: int, text: str, reply_to: Message) -> None:
         """One user message (typed, or a tapped option): get the assistant's turn and act on it."""
         history = await conversation.get_history(redis, chat_id)
@@ -231,6 +274,10 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
                 note = await queue_video(chat_id, last, turn)
             else:
                 await bot.send_message(chat_id, "I don't have the file of your last photo anymore.")
+        elif action == "storyboard":
+            await conversation.save_brief(redis, chat_id, [])
+            turn["story_seconds"] = turn["story_seconds"] or _seconds_said(history)
+            note = await start_video(chat_id, language, turn, last, text)
         elif action == "full_quality":
             path = Path(last.get("image_path", ""))
             if last.get("image_path") and path.exists():
@@ -239,7 +286,7 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
             else:
                 await bot.send_message(chat_id, "I don't have the file of your last photo anymore.")
         history.append({"role": "model", "text": turn["reply"] + (f"\n{note}" if note else ""), "action": action})
-        if action in ("create", "video"):
+        if action in ("create", "video", "storyboard"):
             # The session is finished: the next message starts a fresh conversation. The post's details stay
             # in LAST POST for when the user asks to change it.
             history = []
@@ -299,6 +346,7 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         await conversation.set_size(redis, chat_id, None)
         await memory.clear_last(redis, chat_id)
         await conversation.stop_waiting_for_language(redis, chat_id)  # a typed message is no language name
+        await project.clear_active(redis, chat_id)  # a video project keeps going; typing no longer goes to it
 
     async def adopt_upload(chat_id: int) -> None:
         """The user sent a photo and then typed instead of tapping the buttons: the photo becomes the current
@@ -430,7 +478,11 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
             await msg.edit_text(f"{msg.text}\n👉 {label} · {resolution.split(' ')[0].replace('x', '×')}")
         except TelegramBadRequest:
             pass
-        await start_questions(chat_id, language, platform_code, video=kind == "v", resolution=resolution)
+        if kind == "v":  # a video: described once, then a length, a storyboard to approve, clip by clip
+            await conversation.reset(redis, chat_id)
+            await videos.start(chat_id, language, CHOICES[platform_code][1], resolution)
+            return
+        await start_questions(chat_id, language, platform_code, video=False, resolution=resolution)
 
     async def start_questions(chat_id: int, language: str | None, platform_code: str, video: bool,
                               resolution: str | None = None) -> None:
@@ -634,10 +686,9 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
             question = menu.text(language, "write_edit")
             await bot.send_message(chat_id, question)
             await conversation.save_history(redis, chat_id, [{"role": "model", "text": question, "action": "chat"}])
-        else:  # video: show the photo in the video's size as the first frame, and ask to confirm it
-            await bot.send_photo(chat_id, FSInputFile(await asyncio.to_thread(preview, path)),
-                                 caption=f"{preset.label} · {size_label(resolution)}")
-            await _offer_video(bot, redis, chat_id, path)
+        else:  # video: a storyboard project whose first frame is this photo
+            await videos.start(chat_id, language, preset.key, resolution, first_frame=str(path),
+                               photo=post["description"])
 
     @router.callback_query(F.data.startswith(HISTORY))
     async def history_open(callback: CallbackQuery) -> None:
@@ -711,6 +762,8 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
             log.info("Chat %s chose the language %r", message.chat.id, language)
             await welcome(message.chat.id, language, message)
             return
+        if await videos.on_text(message):  # a video project was waiting for this (description, length, a change)
+            return
         # Typing takes over from the button questions: the AI answers, and old buttons stop working.
         await conversation.clear_wizard(redis, message.chat.id)
         await conversation.clear_video_choice(redis, message.chat.id)
@@ -736,19 +789,12 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
             await msg.edit_text(f"{msg.text}\n\n👉 {menu.text(language, 'video_ok')}")
         except TelegramBadRequest:
             pass
-        # The first frame is confirmed. Next: the length (with a warning), then "anything to add?".
-        question = menu.text(language, "video_length")
-        kb = InlineKeyboardBuilder()
-        kb.button(text=menu.text(language, "len_3"), callback_data=f"{VIDEO_LEN}3")
-        kb.button(text=menu.text(language, "len_5"), callback_data=f"{VIDEO_LEN}5")
-        kb.adjust(2)
-        sent = await bot.send_message(chat_id, question, reply_markup=kb.as_markup())
-        await conversation.save_video_choice(redis, chat_id, {"stem": Path(last["image_path"]).stem,
-                                                              "message_id": sent.message_id})
-        history = await conversation.get_history(redis, chat_id)
-        history += [{"role": "user", "text": menu.text(language, "video_ok")},
-                    {"role": "model", "text": question, "action": "chat"}]
-        await conversation.save_history(redis, chat_id, history)
+        # The first frame is confirmed: a storyboard video starts from this photo (the bot asks the length).
+        await conversation.clear_video_choice(redis, chat_id)
+        await conversation.reset(redis, chat_id)
+        await videos.start(chat_id, language, _video_preset(last.get("preset", "")), resolution_of(last),
+                           idea=last.get("idea") or last.get("image_prompt", ""), first_frame=last["image_path"],
+                           photo=last.get("description") or last.get("image_prompt", "").split(" | edited:")[0])
 
     @router.callback_query(F.data.startswith(REMAKE))
     async def remake_in_size(callback: CallbackQuery) -> None:

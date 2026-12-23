@@ -9,6 +9,7 @@ video falls back to the online Space, then to an FFmpeg zoom.
 import logging
 import math
 import random
+import threading
 import time
 from pathlib import Path
 
@@ -24,6 +25,10 @@ _up = False
 
 class ComfyError(Exception):
     pass
+
+
+class Stopped(Exception):
+    """The user pressed Stop: the workflow was interrupted and nothing was saved."""
 
 
 def available(cfg: Config) -> bool:
@@ -57,8 +62,21 @@ def upload(cfg: Config, path: Path) -> str:
     return resp.json()["name"]
 
 
-def run(cfg: Config, workflow: dict, dest_dir: Path, timeout: float) -> list[Path]:
-    """Run a workflow and download its output files into dest_dir."""
+def _abort(cfg: Config, prompt_id: str) -> None:
+    """Take the workflow out of ComfyUI's queue, or interrupt it (between denoising steps) if it's running."""
+    try:
+        httpx.post(f"{cfg.comfy_url}/queue", json={"delete": [prompt_id]}, timeout=10)
+        running = httpx.get(f"{cfg.comfy_url}/queue", timeout=10).json().get("queue_running", [])
+        if any(len(item) > 1 and item[1] == prompt_id for item in running):
+            httpx.post(f"{cfg.comfy_url}/interrupt", json={"prompt_id": prompt_id}, timeout=10)
+    except httpx.HTTPError as exc:
+        log.warning("Couldn't stop ComfyUI's workflow: %r", exc)
+
+
+def run(cfg: Config, workflow: dict, dest_dir: Path, timeout: float,
+        stop: threading.Event | None = None) -> list[Path]:
+    """Run a workflow and download its output files into dest_dir. If `stop` is set while it runs, the
+    workflow is interrupted and Stopped is raised."""
     global _up
     _free_vram_from_ollama(cfg)
     resp = httpx.post(f"{cfg.comfy_url}/prompt", json={"prompt": workflow}, timeout=30)
@@ -72,6 +90,9 @@ def run(cfg: Config, workflow: dict, dest_dir: Path, timeout: float) -> list[Pat
         except httpx.HTTPError as exc:
             _up = False
             raise ComfyError(f"ComfyUI stopped answering: {exc}") from exc
+        if stop is not None and stop.is_set():
+            _abort(cfg, prompt_id)
+            raise Stopped
         if entry and entry.get("status", {}).get("completed") is not None:
             break
         if time.monotonic() > deadline:
@@ -141,4 +162,44 @@ def video(image_name: str, prompt: str, width: int, height: int, seconds: float,
         "16": {"class_type": "CreateVideo", "inputs": {"images": ["15", 0], "fps": 16.0}},
         "17": {"class_type": "SaveVideo", "inputs": {
             "video": ["16", 0], "filename_prefix": f"bot/{prefix}", "format": "mp4", "codec": "h264"}},
+    }
+
+
+def photo(prompt: str, width: int, height: int, prefix: str) -> dict:
+    """Z-Image Turbo text-to-image, 8 steps: about 11 s for 1024x1024 with the model loaded (C:\\AI\\benchmark)."""
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "z_image_turbo_bf16.safetensors", "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen_3_4b.safetensors", "type": "lumina2", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "ae.safetensors"}},
+        "4": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3.0}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "6": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["5", 0]}},
+        "7": {"class_type": "EmptySD3LatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
+        "8": {"class_type": "KSampler", "inputs": {
+            "model": ["4", 0], "seed": random.randint(1, 2**31), "steps": 8, "cfg": 1.0, "sampler_name": "res_multistep",
+            "scheduler": "simple", "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["7", 0], "denoise": 1.0}},
+        "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
+        "10": {"class_type": "SaveImage", "inputs": {"images": ["9", 0], "filename_prefix": f"bot/{prefix}"}},
+    }
+
+
+def photo_edit(image_name: str, instruction: str, prefix: str) -> dict:
+    """FLUX.1 Kontext dev (FP8), 20 steps: about 58 s. Non-commercial license."""
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "flux1-dev-kontext_fp8_scaled.safetensors", "weight_dtype": "default"}},
+        "2": {"class_type": "DualCLIPLoader", "inputs": {
+            "clip_name1": "clip_l.safetensors", "clip_name2": "t5xxl_fp8_e4m3fn_scaled.safetensors", "type": "flux", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "ae.safetensors"}},
+        "4": {"class_type": "LoadImage", "inputs": {"image": image_name}},
+        "5": {"class_type": "FluxKontextImageScale", "inputs": {"image": ["4", 0]}},
+        "6": {"class_type": "VAEEncode", "inputs": {"pixels": ["5", 0], "vae": ["3", 0]}},
+        "7": {"class_type": "CLIPTextEncode", "inputs": {"text": instruction, "clip": ["2", 0]}},
+        "8": {"class_type": "ReferenceLatent", "inputs": {"conditioning": ["7", 0], "latent": ["6", 0]}},
+        "9": {"class_type": "FluxGuidance", "inputs": {"conditioning": ["8", 0], "guidance": 2.5}},
+        "10": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["7", 0]}},
+        "11": {"class_type": "KSampler", "inputs": {
+            "model": ["1", 0], "seed": random.randint(1, 2**31), "steps": 20, "cfg": 1.0, "sampler_name": "euler",
+            "scheduler": "simple", "positive": ["9", 0], "negative": ["10", 0], "latent_image": ["6", 0], "denoise": 1.0}},
+        "12": {"class_type": "VAEDecode", "inputs": {"samples": ["11", 0], "vae": ["3", 0]}},
+        "13": {"class_type": "SaveImage", "inputs": {"images": ["12", 0], "filename_prefix": f"bot/{prefix}"}},
     }

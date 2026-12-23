@@ -25,7 +25,7 @@ from app.presets import PRESETS
 log = logging.getLogger(__name__)
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-ACTIONS = ("chat", "create", "edit", "full_quality", "video")
+ACTIONS = ("chat", "create", "edit", "full_quality", "video", "storyboard")
 OLLAMA_HISTORY = 12  # messages
 BRIEF_KEYS = ("format", "subject", "people", "place", "style", "mood", "colors",
               "caption_tone", "caption_language", "extras", "avoid", "motion", "camera", "video_length")
@@ -100,44 +100,45 @@ edit_target = "photo", "caption" or "both". If the caption changes, put the whol
 hashtags at the end in new_caption. The photo editor changes only what is asked and keeps the rest. \
 If the request is unclear, ask first (action "chat").
 - action "full_quality": they want the original full-quality file of the last photo.
-- action "video": make the video from the last photo, ONLY after the video questions (VIDEOS below) are \
-answered and the user confirmed.
+- action "storyboard" with use_photo true: they want a video of the last photo (see VIDEOS below).
+- action "video": ONLY to fix a single-clip video that was already made (FIXING A VIDEO below).
 - Anything else is a new post: ask about it from scratch, with an empty brief.
 
 SAVED PREFERENCES (below) are the user's choices from earlier posts. Use them only if the user asks \
 ("same as before", "use my preferences", "like last time") or asks what they are: then put them in the brief \
 and don't ask about those things again.
 
-VIDEOS: the bot always makes the photo first. For Instagram Reels, YouTube Shorts and Telegram stories it then \
-offers to turn the photo into a short video (the photo comes to life); for other formats only if the user asks. \
-If the user chose a video at the start, the format is already set: ask about the photo as usual and mention \
-once that it comes to life right after. If the user \
-asks for a video before the post exists, say the photo comes first and the video is offered right after it.
-After the photo of a video format is made, the bot shows it as the video's FIRST FRAME and asks whether \
-this is how the user sees it. NEVER make the video right after that confirmation. The steps are:
-1. if they confirm the frame ("yes", "good"), ask how long the video should be: options "3 seconds · faster" \
-and "5 seconds · slower", and WARN that a longer video takes longer to make (about 2-3 min for 3 seconds, about 4 min for 5 seconds);
-2. after the length, ask whether they'd like to add anything (for example how things should move), with the \
-single option "🎬 Create video";
-3. only when they tap or say create (or say "no, nothing" after step 2), set action "video": \
-video_prompt = one ENGLISH sentence on what moves and how, fitting THIS photo (see LAST POST; use its \
-planned motion if it has one), including any motion the user asked for; video_seconds = the chosen length (3 or 5).
-If they want something in the photo changed at any point, use action "edit" as usual; the bot then shows the \
-new frame and asks again. If they ask for a video of the last photo at another time, start at step 1.
-FIXING A VIDEO: when LAST POST says a video was already made and the user complains about the VIDEO or its \
-motion ("the water looks wrong", "it moves weird", "fix the video", "make it slower"), do NOT use "edit" (that \
-changes the photo, not the video). Set action "video" right away (no questions again): video_prompt = a NEW \
+VIDEOS: the bot makes videos of 3 to 30 seconds. Up to 5 seconds is one shot; longer videos are several \
+shots of 3-5 seconds, each made from its own first frame. The bot itself then asks the length with buttons (if \
+unknown), shows one frame per shot for the user to approve, and makes the video clip by clip; the user can stop, \
+edit or redo clips with buttons. So when the user wants a video, do NOT ask about length, motion or details and \
+do NOT make a photo first: set action "storyboard" right away with
+- video_idea: what the video shows and what happens, with every detail the user gave in this conversation \
+(in the user's words; any language);
+- use_photo: true if the video should start from the LAST POST photo (the user's own photo they just sent, or \
+the photo just made, "animate this", "make a video of it"); false for a completely new video;
+- video_seconds: the length if the user said one anywhere in this conversation (3-30), else 0.
+Before a NEW video (use_photo false) you need only one thing: where it will be posted. If the platform isn't \
+known yet, ask that single question first (action "chat", options like "📷 Instagram Reels", "▶️ YouTube Shorts", \
+"✈️ Telegram story"), then set action "storyboard" with format = ig_reel, yt_short or tg_story. Never say you are \
+starting the video unless action is "storyboard" in the same answer. With "storyboard", "reply" just says you're starting \
+and that the frames come first for approval; never ask to confirm then.
+If they ask for more than 30 seconds, do not start: say the maximum is 30 seconds and offer 30 (action "chat"). \
+If they only say "a video" with nothing about what it shows and there is no LAST POST photo, ask one short \
+question about what the video should show first (action "chat"), with 3-4 example options.
+FIXING A VIDEO: only when LAST POST says "video: a single clip already made" and the user complains about that \
+VIDEO or its motion ("it moves weird", "make it slower"), set action "video" right away: video_prompt = a NEW \
 English description of the motion that fixes what they said, naming the real things in the photo and how they \
-realistically move (e.g. "the waterfall streams down naturally over the rocks, the rocks stay still and dry"); \
-video_seconds = the length used before (3 if unknown); reply that you're remaking the video. Use "edit" only if \
-they clearly want the PHOTO itself changed (colors, objects, background).
-A video is 3-5 seconds made from the photo: things in it move, but no new scenes, no text and no sound.
+realistically move; video_seconds = the length used before (3 if unknown). Use "edit" only if they clearly want \
+the PHOTO itself changed. If LAST POST says a storyboard video was made and they want it different, use action \
+"storyboard" with use_photo true and their wishes in video_idea.
+Videos have no text and no sound.
 The bot can't make several photos in one post, or text inside the image. Say so if asked.
 
 Answer with JSON only. "language", "reply" (your message to the user) and "action" are ALWAYS required; \
 include only the other fields you need: a question needs just \
 {"language": "...", "reply": "...", "options": [...], "brief": [{"key": "...", "label": "...", "value": "..."}], "action": "chat"}; \
-add format, image_prompt, caption, hashtags (and video_prompt for ig_reel, yt_short and tg_story) for "create"; edit_change, edit_target and new_caption for "edit"; video_prompt and video_seconds for "video"."""
+add format, image_prompt, caption, hashtags (and video_prompt for ig_reel, yt_short and tg_story) for "create"; edit_change, edit_target and new_caption for "edit"; video_prompt and video_seconds for "video"; video_idea, use_photo and video_seconds for "storyboard" (and format if the user named a platform)."""
 
 GEMINI_SCHEMA = {
     "type": "OBJECT",
@@ -164,13 +165,16 @@ GEMINI_SCHEMA = {
         "hashtags": {"type": "ARRAY", "items": {"type": "STRING"}},
         "video_prompt": {"type": "STRING"},
         "video_seconds": {"type": "NUMBER"},
+        "video_idea": {"type": "STRING"},
+        "use_photo": {"type": "BOOLEAN"},
         "edit_change": {"type": "STRING"},
         "edit_target": {"type": "STRING"},
         "new_caption": {"type": "STRING"},
     },
     "required": ["language", "reply", "action"],
     "propertyOrdering": ["language", "reply", "options", "brief", "action", "format", "image_prompt", "caption", "hashtags",
-                         "video_prompt", "video_seconds", "edit_change", "edit_target", "new_caption"],
+                         "video_prompt", "video_seconds", "video_idea", "use_photo", "edit_change", "edit_target",
+                         "new_caption"],
 }
 
 
@@ -231,13 +235,13 @@ def _instructions(last: dict[str, Any] | None, prefs: list[dict[str, str]], lang
             "- NEVER plan or create a new photo (no action \"create\", no questions about what a new photo should "
             "show) unless they clearly ask for a completely new, different picture.\n"
             "- They want it to move / come to life / a video (e.g. 'the beetle flies and lands on the leaf') -> "
-            "follow the VIDEO steps from step 1 (length, then anything to add, then action \"video\" with a "
-            "video_prompt that names the real things in THIS photo and how they move).\n"
+            "action \"storyboard\" right away with use_photo true (see VIDEOS); video_idea names the real things "
+            "in THIS photo and what happens.\n"
             "- They want something in it changed (colors, objects, background) -> action \"edit\".\n"
             "- They want a caption -> action \"edit\" with edit_target \"caption\" and the caption in new_caption.\n"
             "- Never say you made this photo."
-            + ("\n- video: already made from this photo; if they complain about it, remake it (FIXING A VIDEO)"
-               if last.get("video_path") else "")
+            + ("\n- video: a single clip already made from this photo; if they complain about it, remake it "
+               "(FIXING A VIDEO)" if last.get("video_path") else "")
         )
     return (
         text + "\n\nLAST POST (already sent; only if the user refers to it):\n"
@@ -247,7 +251,8 @@ def _instructions(last: dict[str, Any] | None, prefs: list[dict[str, str]], lang
         + (" (the user's OWN photo, which they sent; edit it as asked, never say you made it)" if last.get("uploaded") else "")
         + "\n"
         f"- caption: {last.get('caption', '')}\n"
-        + ("- video: already made from this photo" if last.get("video_path")
+        + (f"- video: a {last.get('video_seconds', '')}-second storyboard video was made" if last.get("project")
+           else "- video: a single clip already made" if last.get("video_path")
            else "- video: offered, not made yet" if preset and preset.video else "- video: none")
     )
 
@@ -472,6 +477,102 @@ async def describe_photo(cfg: Config, image: Path) -> str:
         return ""
 
 
+async def ask_json(cfg: Config, prompt: str) -> dict[str, Any]:
+    """One JSON answer to a one-off prompt: Gemini, else the Ollama cloud model, else the local model (on the
+    CPU). Raises if none answers."""
+    if cfg.gemini_api_key and _gemini_slot(cfg):
+        try:
+            return await _gemini_once(cfg, {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                                            "generationConfig": {"responseMimeType": "application/json"}})
+        except Exception as exc:
+            log.warning("Gemini failed on a one-off prompt, using the backup: %r", exc)
+    history = [{"role": "user", "text": prompt}]
+    if cfg.ollama_cloud_model:
+        try:
+            return await _ollama(cfg, "Answer with JSON only.", history, cloud=True)
+        except Exception as exc:
+            log.warning("Ollama cloud failed on a one-off prompt, using the local AI: %r", exc)
+    return await _ollama(cfg, "Answer with JSON only.", history)
+
+
+STORYBOARD = """\
+Plan a short social media video ({format}, {shape}) made of {count} shot(s), lasting {lengths} seconds.
+Each shot is made by an image-to-video AI from its own first frame (a still image): a few seconds of simple, \
+realistic motion, no cuts inside a shot.
+
+The user's description: {idea}
+Style: {style}
+
+Follow the description EXACTLY. The shots are the actions the user asked for, in the order they said them, \
+spread over the shots. Do NOT invent new places, new characters, new animals or a different story. If there \
+are fewer actions than shots, continue the same action naturally in the next shot (same subject, same place, a \
+slightly different camera angle or moment). If there are more actions than shots, put several small actions in \
+one shot.
+
+Answer with JSON only:
+{{"look": "one ENGLISH sentence repeated in every frame so all shots match: the style ({style}), lighting, \
+colors, the place, and the exact appearance of the main subject (kind, age, size, fur or clothes, colors)",
+ "shots": [{{"image": "ENGLISH description of this shot's first frame: the subject, its pose, the setting, \
+composition and camera angle",
+   "edit": "for shots 2 and later: a short ENGLISH command for a photo editor that turns SHOT 1's frame into \
+this shot's frame, changing only the pose, action or camera framing and keeping the same subject, place, colors \
+and style, e.g. 'Make the tiger cub sit up and look at the camera'. For shot 1: \"\"",
+   "motion": "one ENGLISH sentence: what moves during the shot and how, physically realistic, which things \
+stay still"}}],
+ "caption": "a ready-to-post caption in {language}, WITHOUT hashtags",
+ "hashtags": ["#..."]}}
+Exactly {count} shot(s). No text, letters or logos in the images."""
+
+FIRST_FRAME = """
+Shot 1's first frame is the user's own photo: {photo}
+Every shot shows THIS subject (the same individual, not another one of its kind) in this place. Shot 1's \
+"image" describes the photo (in the chosen style), and every later shot's "edit" changes only its pose, action \
+or framing."""
+
+
+async def storyboard(cfg: Config, idea: str, format_label: str, resolution: str, lengths: list[int],
+                     language: str, photo: str = "", style: str = "") -> dict[str, Any]:
+    """The shots of a storyboard video: {"look", "shots": [{"image", "motion"}], "caption"}. `photo`: what's in
+    the photo that is shot 1's frame, if there is one. Raises if no AI answers or the answer has no shots."""
+    ratio = resolution.partition(" ")[2].strip(" ()") or resolution
+    prompt = STORYBOARD.format(format=format_label, shape=f"{ratio} frame", count=len(lengths),
+                               lengths=" + ".join(str(s) for s in lengths), idea=idea[:1500], language=language,
+                               style=style or "whatever fits the description best")
+    raw = await ask_json(cfg, prompt + (FIRST_FRAME.format(photo=photo[:800]) if photo else ""))
+    shots = [s for s in raw.get("shots") or [] if isinstance(s, dict) and str(s.get("image") or "").strip()]
+    if not shots:
+        raise ValueError("the storyboard answer has no shots")
+    while len(shots) < len(lengths):  # too few: repeat the last shot (the motion makes it differ)
+        shots.append(shots[-1])
+    tags = " ".join(h if str(h).startswith("#") else f"#{h}" for h in (str(x).strip() for x in raw.get("hashtags") or []) if h)
+    caption = str(raw.get("caption") or "").strip()
+    return {
+        "look": str(raw.get("look") or "").strip(),
+        "shots": [{"image": str(s["image"]).strip(), "motion": str(s.get("motion") or "").strip(),
+                   "edit": str(s.get("edit") or "").strip()} for s in shots[:len(lengths)]],
+        "caption": caption + (f"\n\n{tags}" if caption and tags else ""),
+    }
+
+
+CLIP_CHANGE = """\
+One shot of a short video is made by an image-to-video AI from a first frame.
+First frame: {image}
+Current motion: {motion}
+The user wants this change: "{change}"
+Answer with JSON only:
+{{"motion": "the new motion for this shot, one or two ENGLISH sentences, including the change; physically \
+realistic, no cuts",
+ "image_change": "if the change needs the FIRST FRAME itself to look different (objects, colors, clothes, \
+background, people), a short direct ENGLISH command for a photo editor, like 'Make the coat red'; otherwise \"\""}}"""
+
+
+async def clip_change(cfg: Config, image: str, motion: str, change: str) -> dict[str, str]:
+    """A user's change to one clip, as a new motion (and an edit of its first frame, if needed)."""
+    raw = await ask_json(cfg, CLIP_CHANGE.format(image=image[:800], motion=motion[:500], change=change[:500]))
+    return {"motion": str(raw.get("motion") or "").strip() or f"{motion}. {change}",
+            "image_change": str(raw.get("image_change") or "").strip()}
+
+
 def _clean_photo_caption(raw: dict[str, Any]) -> dict[str, Any]:
     hashtags = raw.get("hashtags") if isinstance(raw.get("hashtags"), list) else []
     caption = str(raw.get("caption") or "").strip()
@@ -488,6 +589,14 @@ def _seconds(value: Any) -> float:
         return 5.0 if float(value) >= 4.5 else 3.5
     except (TypeError, ValueError):
         return 3.5
+
+
+def _whole_seconds(value: Any) -> int:
+    """A storyboard video's length in whole seconds, or 0 if not given."""
+    try:
+        return int(round(float(value)))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _clean(raw: dict[str, Any]) -> dict[str, Any]:
@@ -507,6 +616,9 @@ def _clean(raw: dict[str, Any]) -> dict[str, Any]:
         "hashtags": [str(t).strip() for t in hashtags if str(t).strip()],
         "video_prompt": text("video_prompt"),
         "video_seconds": _seconds(raw.get("video_seconds")),
+        "story_seconds": _whole_seconds(raw.get("video_seconds")),
+        "video_idea": text("video_idea"),
+        "use_photo": raw.get("use_photo") is True or str(raw.get("use_photo")).lower() == "true",
         "edit_change": text("edit_change"),
         "edit_target": text("edit_target") if text("edit_target") in ("photo", "caption", "both") else "photo",
         "new_caption": text("new_caption"),

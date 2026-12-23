@@ -9,6 +9,7 @@
 import logging
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 
 from gradio_client import handle_file
@@ -28,25 +29,34 @@ def size(resolution: str) -> tuple[str, str]:
     return w, h
 
 
-def animate(cfg: Config, image: Path, motion: str, resolution: str, seconds: float = SECONDS) -> tuple[Path, bool]:
-    """Make an MP4 next to the photo. Returns (path, ai) where ai=False means the zoom backup was used."""
-    dest = image.with_suffix(".mp4")
+def animate(cfg: Config, image: Path, motion: str, resolution: str, seconds: float = SECONDS,
+            dest: Path | None = None, stop: threading.Event | None = None) -> tuple[Path, bool]:
+    """Make an MP4 (next to the photo unless dest is given), exactly `seconds` long. Returns (path, ai) where
+    ai=False means the zoom backup was used. If `stop` is set during the local GPU step, comfy.Stopped is raised
+    (no backup is tried)."""
+    exact = dest is not None  # a storyboard clip: the zoom backup must be exactly as long too
+    dest = dest or image.with_suffix(".mp4")
     if comfy.available(cfg):
         try:
-            _animate_local(cfg, image, motion, resolution, dest, seconds)
+            _animate_local(cfg, image, motion, resolution, dest, seconds, stop)
             return dest, True
+        except comfy.Stopped:
+            raise
         except Exception as exc:
             log.warning("Local GPU video failed, trying the online Space: %r", exc)
+    if stop is not None and stop.is_set():
+        raise comfy.Stopped
     try:
         _animate_hf(cfg, image, motion, resolution, dest, seconds)
         return dest, True
     except Exception as exc:
         log.warning("AI video failed, making a zoom video instead: %r", exc)
-    _zoom(image, resolution, dest, seconds)
+    _zoom(image, resolution, dest, seconds, exact)
     return dest, False
 
 
-def _animate_local(cfg: Config, image: Path, motion: str, resolution: str, dest: Path, seconds: float) -> None:
+def _animate_local(cfg: Config, image: Path, motion: str, resolution: str, dest: Path, seconds: float,
+                   stop: threading.Event | None = None) -> None:
     """Wan 2.2 on this PC's GPU, made at ~480p and upscaled to the post's size."""
     prompt = f"{motion}. Smooth, natural motion, stable camera, high quality animation."
     log.info("Video prompt (local GPU): %s", prompt)
@@ -55,9 +65,10 @@ def _animate_local(cfg: Config, image: Path, motion: str, resolution: str, dest:
     name = comfy.upload(cfg, image)
     with tempfile.TemporaryDirectory() as tmp:
         src = comfy.run(cfg, comfy.video(name, prompt, vw, vh, min(max(seconds, 1.0), 5.0), image.stem),
-                        Path(tmp), timeout=1500)[0]
+                        Path(tmp), timeout=1500, stop=stop)[0]
         vf = f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},fps={FPS}"
-        _ffmpeg(["-i", str(src), "-vf", vf], dest)
+        # Wan makes seconds x 16 + 1 frames (its 4n+1 rule); the extra frame is cut so clips join exactly.
+        _ffmpeg(["-i", str(src), "-vf", vf, "-t", f"{seconds:g}"], dest)
 
 
 def _animate_hf(cfg: Config, image: Path, motion: str, resolution: str, dest: Path, seconds: float) -> None:
@@ -71,12 +82,13 @@ def _animate_hf(cfg: Config, image: Path, motion: str, resolution: str, dest: Pa
     w, h = size(resolution)
     # Upscale to the post's size and re-encode so every phone plays it (H.264, yuv420p, fast start).
     vf = f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},fps={FPS}"
-    _ffmpeg(["-i", str(src), "-vf", vf], dest)
+    _ffmpeg(["-i", str(src), "-vf", vf, "-t", f"{seconds:g}"], dest)
 
 
-def _zoom(image: Path, resolution: str, dest: Path, seconds: float = SECONDS) -> None:
+def _zoom(image: Path, resolution: str, dest: Path, seconds: float = SECONDS, exact: bool = False) -> None:
     w, h = size(resolution)
-    frames = int(seconds * FPS) + 30  # a bit longer: the zoom has no other motion to look at
+    # A bit longer (the zoom has no other motion to look at), except for a storyboard clip.
+    frames = int(seconds * FPS) + (0 if exact else 30)
     # Scale up first so the slow zoom doesn't jitter, then zoom 1.0 -> 1.15 toward the center.
     vf = (f"scale={int(w) * 4}:-2,zoompan=z='1+0.15*on/{frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
           f":d={frames}:s={w}x{h}:fps={FPS}")

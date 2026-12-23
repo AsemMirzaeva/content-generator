@@ -11,7 +11,7 @@ from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarku
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from app import captions, comfy, conversation, image_gen, jobs, memory, menu, video_gen
+from app import captions, comfy, conversation, image_gen, jobs, memory, menu, project_worker, video_gen
 from app.config import Config
 from app.presets import PRESETS, VIDEO_SIZES, Preset, resolution_of, size_label
 
@@ -29,6 +29,8 @@ class EditImpossible(Exception):
 
 
 async def _status(bot: Bot, job: dict, text: str) -> None:
+    if not job.get("status_message_id"):  # e.g. a storyboard clip: it reports on its own video message
+        return
     try:
         await bot.edit_message_text(text, chat_id=job["chat_id"], message_id=job["status_message_id"])
     except TelegramBadRequest:
@@ -184,7 +186,9 @@ async def edit_post(bot: Bot, redis: Redis, cfg: Config, job: dict, preset: Pres
 
 async def process(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
     preset = PRESETS[job["preset"]]
-    if job.get("video"):
+    if job.get("project"):  # a storyboard video: planning, a keyframe, or one clip
+        await project_worker.process(bot, redis, cfg, job)
+    elif job.get("video"):
         await make_video(bot, redis, cfg, job, preset)
     elif job.get("base") and job.get("change"):
         await edit_post(bot, redis, cfg, job, preset)
