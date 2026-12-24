@@ -11,6 +11,7 @@ All of them get the same instructions and history.
 import asyncio
 import base64
 import json
+import re
 import logging
 import time
 from collections import deque
@@ -300,9 +301,10 @@ async def close() -> None:
         await _session.close()
 
 
-async def _gemini_once(cfg: Config, payload: dict[str, Any]) -> dict[str, Any]:
+async def _gemini_once(cfg: Config, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+    extra = {"timeout": aiohttp.ClientTimeout(total=timeout)} if timeout else {}
     async with _http().post(GEMINI_URL.format(model=cfg.gemini_model), json=payload,
-                            headers={"x-goog-api-key": cfg.gemini_api_key}) as resp:
+                            headers={"x-goog-api-key": cfg.gemini_api_key}, **extra) as resp:
         if resp.status != 200:
             raise RuntimeError(f"Gemini HTTP {resp.status}: {(await resp.text())[:300]}")
         data = await resp.json()
@@ -451,30 +453,72 @@ doing, the setting, colors, light and mood"}"""
 
 
 async def describe_photo(cfg: Config, image: Path) -> str:
-    """What is in a photo the user sent, in English (Gemini, else the local gemma3; both can see images), so the
-    assistant can talk about it. Returns "" if no AI answers."""
+    """What is in a photo the user sent, in English, so the assistant can talk about it. Gemini and the local
+    gemma3 (both can see images) look at it at the same time: Gemini's answer is used, and if Gemini fails the
+    local one is already on its way instead of only starting then. Returns "" if no AI answers."""
     data = base64.b64encode(image.read_bytes()).decode()
-    mime = "image/png" if image.suffix.lower() == ".png" else "image/jpeg"
-    if cfg.gemini_api_key and _gemini_slot(cfg):
-        try:
-            raw = await _gemini_once(cfg, {
-                "contents": [{"role": "user", "parts": [{"inline_data": {"mime_type": mime, "data": data}},
-                                                        {"text": PHOTO_DESCRIBE}]}],
-                "generationConfig": {"responseMimeType": "application/json"},
-            })
-            return str(raw.get("description") or "").strip()
-        except Exception as exc:
-            log.warning("Gemini couldn't describe the photo, using the local AI: %r", exc)
+    mime = {".png": "image/png", ".webp": "image/webp"}.get(image.suffix.lower(), "image/jpeg")
+    local = asyncio.create_task(_describe_local(cfg, data))
     try:
-        payload = {"model": cfg.ollama_model, "stream": False, "format": "json", "keep_alive": "30m",
-                   "messages": [{"role": "user", "content": PHOTO_DESCRIBE, "images": [data]}], "options": ON_CPU}
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
-            async with session.post(f"{cfg.ollama_url}/api/chat", json=payload) as resp:
-                resp.raise_for_status()
-                return str(json.loads((await resp.json())["message"]["content"]).get("description") or "").strip()
-    except Exception as exc:
-        log.warning("No AI could describe the photo: %r", exc)
-        return ""
+        if cfg.gemini_api_key and _gemini_slot(cfg):
+            try:
+                raw = await _gemini_once(cfg, {
+                    "contents": [{"role": "user", "parts": [{"inline_data": {"mime_type": mime, "data": data}},
+                                                            {"text": PHOTO_DESCRIBE}]}],
+                    "generationConfig": {"responseMimeType": "application/json"},
+                })
+                description = str(raw.get("description") or "").strip()
+                if description:
+                    return description
+                log.warning("Gemini described the photo with nothing, using the local AI")
+            except Exception as exc:
+                log.warning("Gemini couldn't describe the photo, using the local AI (already started): %r", exc)
+        try:
+            return await local
+        except Exception as exc:
+            log.warning("No AI could describe the photo: %r", exc)
+            return ""
+    finally:
+        local.cancel()  # not needed once Gemini has answered: frees the processor
+
+
+async def _describe_local(cfg: Config, data: str) -> str:
+    started = time.monotonic()
+    payload = {"model": cfg.ollama_model, "stream": False, "format": "json", "keep_alive": "30m",
+               "messages": [{"role": "user", "content": PHOTO_DESCRIBE, "images": [data]}], "options": ON_CPU}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
+        async with session.post(f"{cfg.ollama_url}/api/chat", json=payload) as resp:
+            resp.raise_for_status()
+            description = str(json.loads((await resp.json())["message"]["content"]).get("description") or "").strip()
+    log.info("The local AI described the photo in %.0f s", time.monotonic() - started)
+    return description
+
+
+ONE_OFF_TIMEOUT = 30  # seconds; one-off prompts (plans) are long answers, and a slower plan beats a worse one
+ONE_OFF_HEDGE_AFTER = 5  # seconds; then the same request is sent again and the first answer is used
+
+
+async def _gemini_hedged(cfg: Config, payload: dict[str, Any]) -> dict[str, Any]:
+    """Gemini, with the request sent a second time if it hasn't answered after ONE_OFF_HEDGE_AFTER seconds
+    (the free tier sometimes stalls for 15 s or more on the same request that usually takes 2 s)."""
+    tasks = [asyncio.create_task(_gemini_once(cfg, payload, ONE_OFF_TIMEOUT))]
+    try:
+        done, _ = await asyncio.wait(tasks, timeout=ONE_OFF_HEDGE_AFTER)
+        if not done and _gemini_slot(cfg):
+            log.info("Gemini is slow on a one-off prompt, sending it a second time")
+            tasks.append(asyncio.create_task(_gemini_once(cfg, payload, ONE_OFF_TIMEOUT - ONE_OFF_HEDGE_AFTER)))
+        error: BaseException | None = None
+        pending = set(tasks)
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task.exception() is None:
+                    return task.result()
+                error = task.exception()
+        raise error or RuntimeError("Gemini gave no answer")
+    finally:
+        for task in tasks:
+            task.cancel()
 
 
 async def ask_json(cfg: Config, prompt: str) -> dict[str, Any]:
@@ -482,8 +526,8 @@ async def ask_json(cfg: Config, prompt: str) -> dict[str, Any]:
     CPU). Raises if none answers."""
     if cfg.gemini_api_key and _gemini_slot(cfg):
         try:
-            return await _gemini_once(cfg, {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                                            "generationConfig": {"responseMimeType": "application/json"}})
+            return await _gemini_hedged(cfg, {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                                              "generationConfig": {"responseMimeType": "application/json"}})
         except Exception as exc:
             log.warning("Gemini failed on a one-off prompt, using the backup: %r", exc)
     history = [{"role": "user", "text": prompt}]
@@ -503,31 +547,75 @@ realistic motion, no cuts inside a shot.
 The user's description: {idea}
 Style: {style}
 
-Follow the description EXACTLY. The shots are the actions the user asked for, in the order they said them, \
-spread over the shots. Do NOT invent new places, new characters, new animals or a different story. If there \
-are fewer actions than shots, continue the same action naturally in the next shot (same subject, same place, a \
-slightly different camera angle or moment). If there are more actions than shots, put several small actions in \
-one shot.
+Follow the description EXACTLY. The shots are the actions and changes the user asked for, in the order they \
+said them, spread over the shots. Do NOT invent new places, new characters, new animals or a different story. \
+NEVER add a person or an animal that the user's description (or photo) doesn't mention. A video may have no \
+person or animal at all: then the subject is the place or the things in it (a landscape, flowers, the sky, a \
+city, food, a product) and the shots show the changes the user asked for (flowers opening, the sky changing \
+color, rain starting). If there are fewer actions than shots, continue the same action naturally in the next \
+shot (same subject, same place, a slightly different moment). If there are more actions than shots, put \
+several small actions in one shot.
 
 Answer with JSON only:
 {{"look": "one ENGLISH sentence repeated in every frame so all shots match: the style ({style}), lighting, \
-colors, the place, and the exact appearance of the main subject (kind, age, size, fur or clothes, colors)",
- "shots": [{{"image": "ENGLISH description of this shot's first frame: the subject, its pose, the setting, \
-composition and camera angle",
+colors, the place, and the exact appearance of the main subject: a person or animal (kind, age, size, fur or \
+clothes, colors) ONLY if the user mentioned one, otherwise the scene itself",
+ "shots": [{{"image": "ENGLISH description of this shot's first frame: the subject, its pose or state, the \
+setting, composition and camera angle",
    "edit": "for shots 2 and later: a short ENGLISH command for a photo editor that turns SHOT 1's frame into \
-this shot's frame, changing only the pose, action or camera framing and keeping the same subject, place, colors \
-and style, e.g. 'Make the tiger cub sit up and look at the camera'. For shot 1: \"\"",
+this shot's frame: the change the user asked for at this point (a pose or action, or a change in the scene such \
+as 'Make the tulips fully open and the sky deep purple' or 'Add light rain'), keeping the same subject, place \
+and style. If an action needs something that shot 1's frame doesn't show (a plant to chew, an umbrella \
+in the rain, a ball to kick), this command must ADD it clearly and visibly, naming it, its size and where it is, \
+e.g. 'Put a big bunch of fresh green acacia leaves in the giraffe's mouth'. Never write an edit that assumes \
+something is already there when it isn't. For shot 1: \"\"",
    "motion": "one ENGLISH sentence: what moves during the shot and how, physically realistic, which things \
 stay still"}}],
  "caption": "a ready-to-post caption in {language}, WITHOUT hashtags",
  "hashtags": ["#..."]}}
 Exactly {count} shot(s). No text, letters or logos in the images."""
 
+QUESTIONS = 10
+CONTINUOUS = """
+
+IMPORTANT: the video is ONE continuous take. Shot 1 starts from the first frame; every later shot starts \
+exactly where the previous shot ended (same camera, same place, same subject), so each "motion" says what \
+happens NEXT, continuing smoothly from the end of the previous shot. No cuts, no jumps back. "edit" is not \
+used: write "" for every shot.
+Also add "questions": up to {questions} short questions in {language} for the user, asked one at a time while \
+the video is being made, whose answers make the LATER shots better and more detailed (what should happen next, \
+how fast, camera movement, mood, lighting or weather changes, small details of the subject's action, how it \
+should end). Each question has 2-4 short answer options in {language}. Don't ask what the description already \
+says. Format: "questions": [{{"q": "...", "options": ["...", "..."]}}]"""
+
+DETAIL_MOTION = """\
+One part of a continuous video is made by an image-to-video AI. It starts exactly where the previous part \
+ended.
+The video is about: {idea}
+The plan for this part: {motion}
+The previous part's motion: {previous}
+The user answered these questions while the video was being made:
+{answers}
+Rewrite this part's motion using the user's answers where they apply, still continuing smoothly from the \
+previous part. Keep it physically realistic, no cuts, one or two ENGLISH sentences. Never add a person or \
+animal the user didn't mention.
+Answer with JSON only: {{"motion": "..."}}"""
+
+
+async def detail_motion(cfg: Config, idea: str, motion: str, previous: str, answers: list[dict[str, str]]) -> str:
+    """A part's planned motion, improved with the user's answers to the detail questions."""
+    listed = "\n".join(f"- {a['q']} -> {a['a']}" for a in answers[-QUESTIONS:])
+    raw = await ask_json(cfg, DETAIL_MOTION.format(idea=idea[:600], motion=motion[:500], previous=previous[:500],
+                                                   answers=listed))
+    return str(raw.get("motion") or "").strip() or motion
+
+
 FIRST_FRAME = """
 Shot 1's first frame is the user's own photo: {photo}
-Every shot shows THIS subject (the same individual, not another one of its kind) in this place. Shot 1's \
-"image" describes the photo (in the chosen style), and every later shot's "edit" changes only its pose, action \
-or framing."""
+Every shot shows THIS photo's subject (the same individual, not another one of its kind) or, if the photo \
+has no person or animal, THIS scene, in this place. Shot 1's "image" describes the photo (in the chosen style), \
+and every later shot's "edit" makes only the changes the user asked for. Don't add people or animals that are \
+not in the photo unless the user asked for them."""
 
 
 async def storyboard(cfg: Config, idea: str, format_label: str, resolution: str, lengths: list[int],
@@ -538,7 +626,18 @@ async def storyboard(cfg: Config, idea: str, format_label: str, resolution: str,
     prompt = STORYBOARD.format(format=format_label, shape=f"{ratio} frame", count=len(lengths),
                                lengths=" + ".join(str(s) for s in lengths), idea=idea[:1500], language=language,
                                style=style or "whatever fits the description best")
-    raw = await ask_json(cfg, prompt + (FIRST_FRAME.format(photo=photo[:800]) if photo else ""))
+    prompt += FIRST_FRAME.format(photo=photo[:800]) if photo else ""
+    prompt += CONTINUOUS.format(language=language, questions=QUESTIONS)
+    for attempt in range(3):
+        raw = await ask_json(cfg, prompt)
+        added = _invented_beings(raw, f"{idea} {photo}")
+        if not added:
+            break
+        log.warning("The storyboard added %s, which the user never mentioned (attempt %s)", added, attempt + 1)
+        prompt += (f"\n\nIMPORTANT: your last answer added {', '.join(sorted(added))}, which the user never "
+                   "mentioned. Remove them completely: no person or animal that isn't in the description or photo.")
+    else:
+        raise ValueError(f"the storyboard kept adding {added}")
     shots = [s for s in raw.get("shots") or [] if isinstance(s, dict) and str(s.get("image") or "").strip()]
     if not shots:
         raise ValueError("the storyboard answer has no shots")
@@ -551,7 +650,78 @@ async def storyboard(cfg: Config, idea: str, format_label: str, resolution: str,
         "shots": [{"image": str(s["image"]).strip(), "motion": str(s.get("motion") or "").strip(),
                    "edit": str(s.get("edit") or "").strip()} for s in shots[:len(lengths)]],
         "caption": caption + (f"\n\n{tags}" if caption and tags else ""),
+        "questions": _questions(raw.get("questions")),
     }
+
+
+def _questions(raw: Any) -> list[dict[str, Any]]:
+    out = []
+    for q in raw if isinstance(raw, list) else []:
+        if isinstance(q, dict) and str(q.get("q") or "").strip():
+            options = [str(o).strip()[:40] for o in q.get("options") or [] if str(o).strip()][:4]
+            out.append({"q": str(q["q"]).strip()[:300], "options": options})
+    return out[:QUESTIONS]
+
+
+# Words for people and animals: a storyboard that uses one the user (and the photo's description) never did
+# invented a character, like a woman in a tulip field. Groups: any word of a group counts for the others too.
+BEINGS = [
+    {"person", "people", "man", "men", "woman", "women", "girl", "girls", "boy", "boys", "child", "children",
+     "kid", "kids", "baby", "lady", "guy", "human", "humans", "she", "he", "her", "his", "him", "figure",
+     "couple", "family", "model", "farmer", "dancer", "traveler", "tourist", "silhouette"},
+    {"animal", "animals", "dog", "dogs", "puppy", "cat", "cats", "kitten", "bird", "birds", "horse", "horses",
+     "cow", "cows", "sheep", "deer", "butterfly", "butterflies", "bee", "bees", "rabbit", "fox", "tiger", "lion",
+     "bear", "wolf", "fish", "duck", "ducks", "swan", "eagle", "insect", "insects"},
+]
+
+
+def _invented_beings(raw: dict[str, Any], given: str) -> set[str]:
+    """People or animals named in a storyboard answer although the user's text and the photo name none of
+    their group (so 'a man' allows 'he', and 'a cat' allows 'kitten')."""
+    words = lambda text: set(re.findall(r"[a-z]+", text.lower()))
+    told = words(given)
+    plan = words(" ".join([str(raw.get("look") or "")] + [
+        f"{s.get('image', '')} {s.get('edit', '')} {s.get('motion', '')}"
+        for s in raw.get("shots") or [] if isinstance(s, dict)]))
+    found: set[str] = set()
+    for group in BEINGS:
+        if not group & told:
+            found |= group & plan - {"he", "his", "him", "her", "model", "figure"}  # too common to judge alone
+    return found
+
+
+FRAME_CHANGE = """\
+A photo editor AI (FLUX Kontext) will change one frame of a video. It only understands short, direct, concrete \
+ENGLISH commands, like 'Put a small branch with a few green leaves in the giraffe's mouth'.
+The ORIGINAL frame (before any of the user's changes) shows: {image}
+The video is about: {idea}
+The user's requests for this frame, oldest first. They may have typos, be in another language, or be \
+complaints. All of them still apply, except where a later one replaces an earlier one:
+{changes}
+
+Write ONE command, applied to the ORIGINAL frame, that does everything the user still wants. Rules:
+- Keep the user's own sizes, amounts and colors exactly ('little' stays small, 'a few' stays few). Never add \
+words like large, big, vibrant, lush or bright unless the user said them.
+- Anything added must look photographed together with the rest of the photo: the same color grading and \
+tones, light direction, shadows, grain and sharpness. Plants and objects in natural, muted shades that match \
+the photo, never saturated or glowing.
+- If the user says something looks fake or AI-made, ask for it smaller, more muted, more natural and better \
+blended into the photo, not bigger or brighter.
+Answer with JSON only:
+{{"edit": "the one ENGLISH command",
+ "summary": "a few words in {language} telling the user what the frame will show"}}"""
+
+
+async def frame_change(cfg: Config, image: str, idea: str, changes: list[str], language: str) -> dict[str, str]:
+    """All of a user's typed changes to one keyframe (oldest first), as one clear command for the photo editor,
+    applied to the frame's original version, plus a short summary in their language. Raises if no AI answers."""
+    listed = "\n".join(f"{n}. \"{c[:400]}\"" for n, c in enumerate(changes[-6:], 1))
+    raw = await ask_json(cfg, FRAME_CHANGE.format(image=image[:800], idea=idea[:600], changes=listed,
+                                                  language=language or "English"))
+    edit = str(raw.get("edit") or "").strip()
+    if not edit:
+        raise ValueError("the answer has no edit")
+    return {"edit": edit, "summary": str(raw.get("summary") or "").strip()}
 
 
 CLIP_CHANGE = """\

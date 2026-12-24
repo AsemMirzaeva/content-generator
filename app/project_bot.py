@@ -15,8 +15,8 @@ from app import assistant, jobs, memory, menu, project
 from app.config import Config
 from app.presets import PRESETS
 from app.project import t
-from app.project_worker import (LIVE, PREFIX, clip_job, data, keyboard, picker, refresh, show_video,
-                                versions_picker)
+from app.project_worker import (LIVE, PREFIX, QA_ENOUGH, QA_SKIP, answer_question, clip_job, data, keyboard,
+                                picker, redo_later, refresh, show_video, stop_questions, versions_picker)
 
 log = logging.getLogger(__name__)
 
@@ -31,17 +31,32 @@ class ProjectBot:
 
     async def start(self, chat_id: int, language: str | None, preset_key: str, resolution: str, idea: str = "",
                     first_frame: str = "", photo: str = "", seconds: int = 0) -> None:
-        """Start a video project: description (asked if not given) -> style -> length (asked if not given) ->
-        storyboard. first_frame: a photo that becomes shot 1's frame."""
+        """Start a video project: length -> description -> style -> storyboard, asking only for what isn't
+        given. first_frame: a photo that becomes shot 1's frame."""
         pid = await project.create(self.redis, chat_id, preset_key, resolution, language, first_frame, photo)
         log.info("Chat %s started video project %s (%s, %s, photo: %s)", chat_id, pid, preset_key, resolution,
                  bool(first_frame))
-        if not idea:
-            await self.bot.send_message(chat_id, t(language, "describe_photo" if first_frame else "describe"))
-            return
-        p = await project.bump(self.redis, pid, idea=idea[:1500], awaiting="style",
+        p = await project.bump(self.redis, pid, idea=idea[:1500],
                                want_seconds=seconds if project.MIN_SECONDS <= seconds <= project.MAX_SECONDS else 0)
-        await self.ask_style(p)
+        await self.next_step(p)
+
+    async def next_step(self, p: dict) -> None:
+        """Ask for the first thing still missing (length, then description, then style); with all three, plan."""
+        if not p.get("want_seconds"):
+            p = await project.bump(self.redis, p["id"], awaiting="length")
+            await self.ask_length(p)
+        elif not p.get("idea"):
+            await project.bump(self.redis, p["id"], awaiting="describe")
+            await self.bot.send_message(p["chat_id"], t(p, "describe_photo" if p.get("first_frame") else "describe"))
+        elif not p.get("style"):
+            p = await project.bump(self.redis, p["id"], awaiting="style")
+            await self.ask_style(p)
+        else:
+            await self.choose_length(p, p["want_seconds"])
+
+    async def set_length(self, p: dict, seconds: int) -> None:
+        p = await project.bump(self.redis, p["id"], want_seconds=seconds)
+        await self.next_step(p)
 
     async def on_text(self, message: Message) -> bool:
         """A typed message while a project waits for one. Returns False if it isn't for the project."""
@@ -53,8 +68,8 @@ class ProjectBot:
             return False
         awaiting, text = p.get("awaiting", ""), message.text.strip()
         if awaiting == "describe":
-            p = await project.bump(self.redis, p["id"], idea=text[:1500], awaiting="style")
-            await self.ask_style(p)
+            p = await project.bump(self.redis, p["id"], idea=text[:1500])
+            await self.next_step(p)
         elif awaiting == "style":
             await self.choose_style(p, text[:200], text[:60])
         elif awaiting == "length":
@@ -63,7 +78,9 @@ class ProjectBot:
             if not project.MIN_SECONDS <= seconds <= project.MAX_SECONDS:
                 await message.reply(t(p, "bad_length"))
             else:
-                await self.choose_length(p, seconds)
+                await self.set_length(p, seconds)
+        elif awaiting.startswith("question:"):
+            await answer_question(self.bot, self.redis, p, int(awaiting.split(":")[1]), text)
         elif awaiting.startswith("frame:") and p["status"] == "storyboard_ready":
             i = int(awaiting.split(":")[1])
             await self.queue_frame(p, i, change=text)
@@ -81,13 +98,10 @@ class ProjectBot:
         await self.bot.send_message(p["chat_id"], t(p, "style"), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
     async def choose_style(self, p: dict, style: str, label: str) -> None:
-        """The style is set (a button's description, or what they typed): then the length, unless it's known."""
-        p = await project.bump(self.redis, p["id"], style=style, awaiting="length")
+        """The style is set (a button's description, or what they typed): then whatever is still missing."""
+        p = await project.bump(self.redis, p["id"], style=style)
         log.info("Project %s style: %s", p["id"], style)
-        if p.get("want_seconds"):
-            await self.choose_length(p, p["want_seconds"])
-        else:
-            await self.ask_length(p)
+        await self.next_step(p)
 
     async def ask_length(self, p: dict) -> None:
         buttons = [InlineKeyboardButton(text=t(p, "len_btn", n=n), callback_data=data(p, "len", n))
@@ -146,6 +160,23 @@ class ProjectBot:
         action, pid = parts[0], parts[1] if len(parts) > 1 else ""
         numbers = [int(x) for x in parts[3:] if x.isdigit()]
         p = await project.get(self.redis, pid)
+        if action == "qa" and p and p["chat_id"] == callback.message.chat.id and len(numbers) == 2:
+            # questions stay answerable while the project's state changes (a part finishing, Stop…)
+            await callback.answer()
+            k, n = numbers
+            if k == int(p.get("qi") or 0) and k < len(p.get("questions") or []):
+                q = p["questions"][k]
+                chosen = q["options"][n] if n < len(q["options"]) else (t(p, "q_skip") if n == QA_SKIP
+                                                                         else t(p, "q_enough"))
+                try:
+                    await callback.message.edit_text(f"{callback.message.text}\n\n👉 {chosen}")
+                except TelegramBadRequest:
+                    pass
+                if n == QA_ENOUGH:
+                    await stop_questions(self.bot, self.redis, p)
+                else:
+                    await answer_question(self.bot, self.redis, p, k, None if n == QA_SKIP else chosen)
+            return
         if not p or len(parts) < 3 or str(p["ver"]) != parts[2] or p["chat_id"] != callback.message.chat.id:
             await callback.answer(t(p, "outdated") if p else "This button is outdated.", show_alert=True)
             return
@@ -163,12 +194,12 @@ class ProjectBot:
                 pass
             await self.choose_style(p, project.STYLES[key][0], label)
 
-        elif action == "len" and status == "draft" and numbers:
+        elif action == "len" and status == "draft" and p.get("awaiting") == "length" and numbers:
             try:
                 await msg.edit_text(f"{msg.text}\n\n👉 {t(p, 'len_btn', n=numbers[0])}")
             except TelegramBadRequest:
                 pass
-            await self.choose_length(p, numbers[0])
+            await self.set_length(p, numbers[0])
 
         elif action == "approve" and status == "storyboard_ready":
             p = await project.bump(self.redis, p["id"], run=True, status="generating", awaiting="")
@@ -215,14 +246,15 @@ class ProjectBot:
             await project.save(self.redis, p["id"], awaiting=f"clip:{numbers[0]}")
             await self._activate(p)
             await self._markup(msg, keyboard(p))
-            await self.bot.send_message(p["chat_id"], t(p, "write_clip", n=numbers[0] + 1))
+            await self.bot.send_message(p["chat_id"], t(p, "write_clip", n=numbers[0] + 1) + self._later_note(p, numbers[0]))
 
         elif action == "credo" and status in ("paused", "review") and numbers:
             i = numbers[0]
             c = project.clip(p, i)
             if c and len(c["versions"]) > 1:  # earlier versions are kept: offer them too
                 await self._markup(msg, versions_picker(p, i))
-                await self.bot.send_message(p["chat_id"], t(p, "versions", n=i + 1, count=len(c["versions"])))
+                await self.bot.send_message(p["chat_id"], t(p, "versions", n=i + 1, count=len(c["versions"]))
+                                            + self._later_note(p, i))
             else:
                 await self.remake(p, i, (c or {}).get("motion") or p["shots"][i]["motion"])
 
@@ -233,10 +265,10 @@ class ProjectBot:
         elif action == "use" and status in ("paused", "review") and len(numbers) == 2:
             i, k = numbers
             c = project.clip(p, i)
-            if c and k < len(c["versions"]):
+            if c and k < len(c["versions"]) and k != c["current"]:
                 c["current"] = k
                 await project.save(self.redis, p["id"], **{f"clip:{i}": c})
-                p = await project.get(self.redis, p["id"])
+                p = await redo_later(self.redis, await project.get(self.redis, p["id"]), i, status)
                 await show_video(self.bot, self.redis, p, await asyncio.to_thread(project.merge, self.cfg, p))
 
         elif action == "finish" and status == "review":
@@ -262,6 +294,10 @@ class ProjectBot:
             "brief": [{"key": "format", "label": menu.text(language, "format"), "value": preset.label}]})
         await self._forget(p)
         log.info("Project %s finished: %s", p["id"], merged.name)
+
+    @staticmethod
+    def _later_note(p: dict, i: int) -> str:
+        return f"\n\n{t(p, 'later_redo')}" if any(j > i for j in project.finished(p)) else ""
 
     async def _markup(self, msg: Message, markup: InlineKeyboardMarkup | None) -> None:
         try:

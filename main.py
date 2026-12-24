@@ -1,7 +1,8 @@
-"""Start the Telegram bot and the background worker.
+r"""Start the Telegram bot and the background workers.
 
-Run:  .venv/bin/python main.py
-Needs: Redis running, Ollama running (for captions), .env with TELEGRAM_BOT_TOKEN.
+Run:  .venv\Scripts\python.exe main.py   (and gateway.py, unless TELEGRAM_VIA=polling)
+Needs: Redis running, RabbitMQ running (unless TELEGRAM_VIA=polling), Ollama running (for captions),
+.env with TELEGRAM_BOT_TOKEN.
 """
 
 import asyncio
@@ -12,7 +13,7 @@ from aiogram.types import MenuButtonCommands
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
-from app import assistant, captions, jobs, menu
+from app import assistant, captions, jobs, menu, updates
 from app.bot import build_router
 from app.config import load_config
 from app.worker import run_worker
@@ -38,7 +39,14 @@ async def main() -> None:
     try:
         await redis.ping()
     except RedisConnectionError:
-        raise SystemExit("Redis isn't running. Start it with:  brew services start redis")
+        raise SystemExit("Redis isn't running. Start it with:  net start Redis")
+
+    if cfg.telegram_via == "rabbitmq":
+        try:  # fail now, with a clear message, rather than on the first update
+            await (await updates.connect(cfg)).close()
+        except Exception as exc:
+            raise SystemExit(f"RabbitMQ isn't reachable ({exc}). Start it with:  net start RabbitMQ\n"
+                             "Or set TELEGRAM_VIA=polling in .env to read Telegram directly.")
 
     warm_up = asyncio.create_task(captions.warm_up(cfg))  # load the local AI while the bot starts
 
@@ -63,7 +71,11 @@ async def main() -> None:
     for worker in workers:
         worker.add_done_callback(_report_worker_exit)
     try:
-        await dp.start_polling(bot)
+        if cfg.telegram_via == "rabbitmq":
+            # gateway.py reads Telegram and queues the updates in RabbitMQ; replies still go straight to Telegram.
+            await updates.consume(dp, bot, redis, cfg)
+        else:
+            await dp.start_polling(bot)
     finally:
         for worker in workers:
             worker.cancel()

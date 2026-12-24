@@ -13,6 +13,7 @@ Then you write what to change, and it edits **that same photo** instead of makin
 - **Edits that keep the photo:** [FLUX.1 Kontext](https://huggingface.co/spaces/black-forest-labs/FLUX.1-Kontext-Dev) changes only what you ask, e.g. "make the cup red" or "remove the girl". Each edit builds on the latest version. Caption changes are rewritten by Gemini.
 - **Captions and hashtags** in your language, styled for each platform.
 - **Backups that stay under the free limit:** the bot counts its Gemini requests and sends at most 12 a minute (the free tier allows 15). From the 13th, or when Gemini fails, an [Ollama](https://ollama.com) cloud model (`gemma4:31b-cloud`, needs `ollama signin`) answers instead. If that isn't set up or fails too, for example with no internet, the local AI (Ollama with `gemma3:4b`) holds the same conversation, less well.
+- **No lost messages on restart:** a small gateway (`gateway.py`) reads Telegram and puts every message in RabbitMQ; the bot reads them from there, so messages sent while the bot restarts wait in the queue instead of being lost.
 - **Job queues:** Redis keeps requests in two lines: videos (this PC's graphics card, one at a time) and photos and edits (online services, two at a time), so a photo never waits behind a video. The bot shows status updates while it works.
 - **Full quality on request:** photos are sent compressed. Write "send full quality" to get the original file.
 - **Language choice:** `/start` greets the user and offers Русский, English and O'zbekcha as buttons; any other language can be typed. The bot remembers it (180 days) and the assistant always answers in it.
@@ -21,7 +22,7 @@ Then you write what to change, and it edits **that same photo** instead of makin
 - **Commands:** `/start` welcome and language choice, `/new` starts over, `/preferences` shows saved preferences, `/language` changes the language, `/help` explains the bot.
 
 - **Videos on this PC's graphics card:** Wan 2.2 runs in ComfyUI on the local GPU (`start.bat` starts it); the online Space is the backup when ComfyUI isn't running.
-- **Storyboard videos, 3–30 seconds:** start from New post → Video → size, from your own photo (Make a video: it becomes the first frame), or just type «a 15 second video of…». You describe the video once and pick the length (3, 5, 10 or 30 s, or type any number up to 30). The AI splits it into shots (3 s each; leftover seconds go to the last shots: 10 s = 3 + 3 + 4) and one frame is drawn per shot. You approve them all, or edit or redraw one; no video is made before that. Then each clip is made from its own approved frame, and the video in the chat grows after every clip (3 s → 6 s → … → 30 s). ❌ Stop pauses (finished clips are kept): then ✏️ Edit a clip, ▶️ Continue or 🗑 Cancel. At the end: 🔄 Redo a clip (old versions are kept and can be picked again) or ✅ Finish, which sends the caption and saves the video to History.
+- **Videos, 3–30 seconds, one continuous shot from your photo:** start from New post → Video → size, from your own photo (Make a video), or just type «a 15 second video of…». The bot asks the length right after the size, then the description and the style. No frames to approve: the video starts at once. Part 1 (3–4 s) is made from your photo; every next part continues from the last moment of the part before, so it plays as one smooth shot. Without a photo, one start picture is drawn from the description. While the video is made, the bot asks up to 10 detail questions one at a time (tap an answer, type your own or skip); the answers shape the parts not made yet. The video in the chat grows after every part. ❌ Stop pauses (finished parts are kept): then ✏️ Edit a part, ▶️ Continue or 🗑 Cancel. At the end: 🔄 Redo a part (old versions are kept) or ✅ Finish, which sends the caption and saves the video to History. Changing a part remakes the parts after it, so the shot stays smooth.
 
 ## Formats
 
@@ -37,7 +38,7 @@ Then you write what to change, and it edits **that same photo** instead of makin
 ## How it works
 
 ```
-Telegram  ──►  Bot (aiogram)  ──►  Redis queue  ──►  Worker
+Telegram  ──►  Gateway  ──►  RabbitMQ  ──►  Bot (aiogram)  ──►  Redis queue  ──►  Worker
                     │                                   │
                     ├─ Gemini: the conversation,         ├─ Z-Image Turbo (HF ZeroGPU): new photos
                     │  image prompt, caption, edits      ├─ FLUX.1 Kontext (HF ZeroGPU): photo edits
@@ -72,6 +73,7 @@ You:  send full quality       →  the original PNG file
 - macOS (developed on an M1 MacBook Air with 8 GB RAM); other systems should work with small changes
 - Python 3.13
 - [Homebrew](https://brew.sh), [Redis](https://redis.io), [FFmpeg](https://ffmpeg.org)
+- [RabbitMQ](https://www.rabbitmq.com) (on Windows: Erlang/OTP 28 and the RabbitMQ installer; it runs as a service), unless `TELEGRAM_VIA=polling`
 - [Ollama](https://ollama.com) with the `gemma3:4b` model (~3.4 GB)
 - A Telegram bot token from [@BotFather](https://t.me/BotFather)
 - A free Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey) (optional, but the conversation is much better with it)
@@ -110,6 +112,8 @@ OLLAMA_CLOUD_MODEL=gemma4:31b-cloud   # needs `ollama signin`; leave empty to go
 CLOUDFLARE_ACCOUNT_ID=       # backup image generator, used when Hugging Face fails
 CLOUDFLARE_API_TOKEN=        # token with the Workers AI permission
 REDIS_URL=redis://localhost:6379/0
+TELEGRAM_VIA=rabbitmq        # rabbitmq: gateway.py queues Telegram updates; polling: main.py reads Telegram itself
+RABBITMQ_URL=amqp://guest:guest@127.0.0.1:5672/
 OLLAMA_URL=http://localhost:11434
 OLLAMA_MODEL=gemma3:4b
 IMAGE_SPACE=Tongyi-MAI/Z-Image-Turbo
@@ -121,8 +125,11 @@ EDIT_SPACE=black-forest-labs/FLUX.1-Kontext-Dev
 ## Run
 
 ```bash
+.venv/bin/python gateway.py   # in its own window; skip with TELEGRAM_VIA=polling
 .venv/bin/python main.py
 ```
+
+On Windows, `start.bat` starts Redis, RabbitMQ, Ollama, ComfyUI, the gateway (minimized) and the bot.
 
 The bot runs while this process runs. Generated images are saved in `outputs/`.
 
@@ -131,7 +138,9 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 | File | Purpose |
 |---|---|
 | `ARCHITECTURE.md` | Full architecture: components, workflow diagrams, data, fallbacks |
-| `main.py` | Starts the bot and the workers (1 for videos, 2 for photos and edits) |
+| `main.py` | Starts the bot and the workers (1 for videos, 2 for photos and edits); reads Telegram updates from RabbitMQ |
+| `gateway.py` | Reads Telegram updates and puts them in RabbitMQ, so none are lost while `main.py` restarts |
+| `app/updates.py` | RabbitMQ: the gateway loop and reading updates into the bot |
 | `app/config.py` | Settings from `.env` |
 | `app/presets.py` | The six formats and their sizes |
 | `app/bot.py` | Telegram messages, buttons, the 📋 choices list, commands |
@@ -142,7 +151,7 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 | `app/image_gen.py` | Z-Image Turbo (new photos) and FLUX.1 Kontext (edits); FLUX.1 schnell on Cloudflare as the backup |
 | `app/worker.py` | Processes queued jobs: new posts and edits |
 | `app/project.py` | Storyboard videos: project state in Redis, length splitting, joining clips, texts |
-| `app/project_worker.py` | Storyboard videos: planning shots, drawing keyframes, making each clip, the video's buttons |
+| `app/project_worker.py` | Videos: planning the parts and the detail questions, making each part from the previous part's last frame, the video's buttons |
 | `app/project_bot.py` | Storyboard videos: description, length, Stop / Continue / Cancel, editing and redoing clips |
 | `app/jobs.py` | Redis job queues: one line for videos, one for photos and edits |
 | `app/memory.py` | Remembers each chat's last post |
@@ -159,6 +168,7 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 ## Roadmap
 
 - [x] Telegram bot with a Redis queue
+- [x] RabbitMQ between Telegram and the bot (gateway process), so restarts lose no messages
 - [x] AI photos (Z-Image Turbo) and captions (Ollama)
 - [x] Photo edits that keep the photo (FLUX.1 Kontext)
 - [x] Gemini conversation that asks before creating, with saved preferences
@@ -167,6 +177,6 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 - [ ] Personal Flux LoRA (your face or brand style)
 - [ ] Voice-over (F5-TTS / XTTS) and subtitles (Whisper)
 - [x] Reels and Shorts videos from the photo: Wan 2.2 on this PC's graphics card through ComfyUI (Wan 2.2 14B FP8: about 2.5 min for a 3 s video), then the Hugging Face Space, then an FFmpeg zoom. New post asks the size with buttons, for photos and videos (1:1, 16:9, 4:3, 9:16 or 3:4), and the photo is generated in that size, so nothing is cut. Under the first frame, size buttons make the photo again in another size. Uploaded photos keep their own shape (nearest generator size). Then the bot asks the length (3 or 5 seconds, with a warning about time and the free limit and the video size), then asks if anything should be added; the video starts only after 🎬 Create video.
-- [x] Storyboard videos up to 30 s: keyframes approved first, clip by clip on the graphics card, Stop / Continue / Edit / Redo
+- [x] Videos up to 30 s: one continuous shot from the user's photo, part by part on the graphics card, detail questions while it's made, Stop / Continue / Edit / Redo
 - [ ] Music and subtitles after ✅ Finish
 - [ ] Talking avatar from a photo (LivePortrait)

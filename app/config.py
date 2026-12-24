@@ -24,6 +24,10 @@ class Config:
     # The free tier allows 15 per minute: 12 leaves room for the occasional second (hedged) request.
     gemini_rpm_budget: int = 12
     redis_url: str = "redis://localhost:6379/0"
+    # How Telegram updates reach the bot: "rabbitmq" (gateway.py puts them in RabbitMQ, main.py reads them;
+    # nothing is lost while main.py restarts) or "polling" (main.py asks Telegram itself, no gateway).
+    telegram_via: str = "rabbitmq"
+    rabbitmq_url: str = "amqp://guest:guest@127.0.0.1:5672/"  # RabbitMQ's default local-only account
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "gemma3:4b"
     # Ollama cloud model (needs `ollama signin` on this PC). Empty = skip straight to the local model.
@@ -57,6 +61,8 @@ def load_config() -> Config:
         gemini_model=os.getenv("GEMINI_MODEL", Config.gemini_model),
         gemini_rpm_budget=int(os.getenv("GEMINI_RPM_BUDGET", Config.gemini_rpm_budget)),
         redis_url=os.getenv("REDIS_URL", Config.redis_url),
+        telegram_via=os.getenv("TELEGRAM_VIA", Config.telegram_via).strip().lower(),
+        rabbitmq_url=os.getenv("RABBITMQ_URL", Config.rabbitmq_url),
         ollama_url=os.getenv("OLLAMA_URL", Config.ollama_url),
         ollama_model=os.getenv("OLLAMA_MODEL", Config.ollama_model),
         ollama_cloud_model=os.getenv("OLLAMA_CLOUD_MODEL", Config.ollama_cloud_model).strip(),
@@ -68,5 +74,7 @@ def load_config() -> Config:
         cloudflare_api_token=os.getenv("CLOUDFLARE_API_TOKEN") or None,
         allowed_user_ids=_int_set(os.getenv("ALLOWED_USER_IDS", "")),
     )
+    if cfg.telegram_via not in ("rabbitmq", "polling"):
+        raise SystemExit("TELEGRAM_VIA must be rabbitmq or polling.")
     cfg.output_dir.mkdir(exist_ok=True)
     return cfg

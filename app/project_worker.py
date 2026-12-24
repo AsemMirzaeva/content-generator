@@ -8,6 +8,7 @@
 
 import asyncio
 import logging
+import subprocess
 import tempfile
 import threading
 from pathlib import Path
@@ -77,7 +78,15 @@ def versions_picker(p: dict[str, Any], i: int) -> InlineKeyboardMarkup:
 
 
 def caption(p: dict[str, Any]) -> str:
-    """The text under the project's video (or on its panel before the first clip)."""
+    """The text under the project's video (or on its panel before the first clip), with a note that a video
+    of more than one part is made part by part while it's still being worked on."""
+    text = _status_text(p)
+    if text and len(p["lengths"]) > 1 and p["status"] in ("generating", "paused", "editing", "review"):
+        text += "\n\n" + t(p, "chunks")
+    return text
+
+
+def _status_text(p: dict[str, Any]) -> str:
     total, count = p["seconds"], len(p["lengths"])
     done = project.finished(p)
     status = p["status"]
@@ -165,8 +174,9 @@ async def _delete(bot: Bot, chat_id: int, message_id: int) -> None:
 # ---- storyboard --------------------------------------------------------------------------------------------
 
 KEEP_ALL = " Keep everything else exactly the same."
-KEEP_SUBJECT = (" It must stay exactly the same individual: {look} Do not replace it with another animal, person or "
-                "object, do not change its colors, markings, age or size. Keep the same place, lighting and style.")
+KEEP_SUBJECT = (" Keep exactly the same subject or scene: {look} Do not replace anything with another animal, person "
+                "or object, do not change its colors, markings, age or size, and do not add people or animals "
+                "unless this command asks for them. Keep the same place and style.")
 RESTYLE = "Redraw this photo in this style: {style}. Keep the same subject, its pose, the place and the composition."
 
 
@@ -225,8 +235,31 @@ async def _later_frame(cfg: Config, p: dict[str, Any], i: int, shot: dict, first
     return await _draw(cfg, p, i, shot["image"])
 
 
+FONT = "C\\:/Windows/Fonts/arialbd.ttf"  # escaped for FFmpeg's filter syntax
+
+
+def numbered(path: Path, n: int) -> Path:
+    """A JPEG copy of a keyframe for the chat with its number in a big badge in the top-left corner, so the
+    user can tell which frame to pick (Telegram hides an album's captions). The PNG used for the video stays
+    clean."""
+    jpg = path.with_suffix(f".n{n}.jpg")
+    if not jpg.exists():
+        badge = (f"drawtext=fontfile='{FONT}':text='{n}':fontsize=h/5:fontcolor=white:box=1:boxcolor=black@0.6:"
+                 "boxborderw=h/40:x=h/25:y=h/25")
+        try:
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(path), "-vf", badge, "-q:v", "3",
+                            str(jpg)], check=True)
+        except (OSError, subprocess.CalledProcessError) as exc:  # no number rather than no frame
+            log.warning("Couldn't put the number on frame %s: %r", n, exc)
+            from app.worker import preview
+            return preview(path)
+    return jpg
+
+
 async def plan(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
-    from app.worker import preview  # the worker imports this module
+    """The AI plans the parts' motions (one continuous take) and the detail questions; the base picture is
+    the user's photo (or, without one, a picture drawn from the description, shown to nobody first). Then the
+    first part goes in the video line at once, and the questions start while it is made."""
     p = await project.get(redis, job["project"])
     if not p or p["status"] != "draft":
         return
@@ -236,50 +269,111 @@ async def plan(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
         board = await assistant.storyboard(cfg, p["idea"], preset.label, p["resolution"], p["lengths"],
                                            p["language"] or "English", p.get("photo", ""), p.get("style", ""))
     except Exception as exc:
-        log.warning("Couldn't plan the storyboard: %r", exc)
+        log.warning("Couldn't plan the video: %r", exc)
         await project.bump(redis, p["id"], awaiting="describe")
         await _status(bot, job, t(p, "no_plan"))
         return
-    log.info("Storyboard %s: %s", p["id"], board)
+    log.info("Plan %s: %s", p["id"], board)
     look = board["look"]
-    shots = [{"image": f"{s['image']}. {look}".strip(". "), "motion": s["motion"], "edit": s.get("edit", ""),
+    shots = [{"image": f"{s['image']}. {look}".strip(". "), "motion": s["motion"], "edit": "",
               "keyframes": [], "current": 0} for s in board["shots"]]
-    count = len(shots)
     await project.save(redis, p["id"], look=look)
     p["look"] = look
-    await _status(bot, job, t(p, "drawing", done=0, count=count))
-    first = await _first_frame(cfg, p, shots[0]["image"])
-    shots[0]["keyframes"] = [str(first)]
-    for i in range(1, count):  # one after another: each is made from frame 1
-        await _status(bot, job, t(p, "drawing", done=i, count=count))
-        shots[i]["keyframes"] = [str(await _later_frame(cfg, p, i, shots[i], first))]
-    await project.save(redis, p["id"], shots=shots, caption=board["caption"])
-
-    previews = [await asyncio.to_thread(preview, Path(s["keyframes"][0])) for s in shots]
-    if count == 1:
-        await bot.send_photo(p["chat_id"], FSInputFile(previews[0]), caption="1")
-    else:
-        await bot.send_media_group(p["chat_id"], [
-            InputMediaPhoto(media=FSInputFile(jpg), caption=str(i + 1))
-            for i, jpg in enumerate(previews)])
+    await _status(bot, job, t(p, "making"))
+    try:
+        base = await _first_frame(cfg, p, shots[0]["image"])
+    except Exception as exc:
+        log.warning("Couldn't make the base picture of project %s: %r", p["id"], exc)
+        await project.bump(redis, p["id"], awaiting="describe")
+        await _status(bot, job, t(p, "no_plan"))
+        return
+    shots[0]["keyframes"] = [str(base)]
+    await project.save(redis, p["id"], shots=shots, caption=board["caption"], questions=board["questions"],
+                       answers=[], qi=0, started=0)
     await _delete(bot, p["chat_id"], job["status_message_id"])
-    p = await project.bump(redis, p["id"], status="storyboard_ready")
-    sent = await bot.send_message(p["chat_id"], board_text(p), reply_markup=keyboard(p))
+    p = await project.bump(redis, p["id"], run=True, status="generating", awaiting="")
+    sent = await bot.send_message(p["chat_id"], caption(p), reply_markup=keyboard(p))
     await project.save(redis, p["id"], control_id=sent.message_id)
+    await jobs.enqueue(redis, clip_job(p, 0))
+    p = await project.get(redis, p["id"])
+    if len(p["lengths"]) > 1 and p.get("questions"):
+        await bot.send_message(p["chat_id"], t(p, "q_intro"))
+        await ask_next_question(bot, redis, p)
+
+
+# ---- detail questions (asked one at a time while the video is made; answers shape the later parts) -------
+
+QA_SKIP, QA_ENOUGH = 98, 99
+
+
+def _shapeable(p: dict[str, Any]) -> bool:
+    """Is there a part not started yet, which answers can still change?"""
+    return int(p.get("started") or 0) < len(p["lengths"]) - 1 and p["status"] in ("generating", "paused")
+
+
+async def ask_next_question(bot: Bot, redis: Redis, p: dict[str, Any]) -> None:
+    """Send question number qi, or, when there are none left (or no part left to shape), stop asking."""
+    questions, k = p.get("questions") or [], int(p.get("qi") or 0)
+    if k >= len(questions) or not _shapeable(p):
+        if k < len(questions):
+            await project.save(redis, p["id"], qi=len(questions))
+        if str(p.get("awaiting", "")).startswith("question:"):
+            await project.save(redis, p["id"], awaiting="")
+        if p.get("answers"):
+            await bot.send_message(p["chat_id"], t(p, "q_thanks"))
+        return
+    q = questions[k]
+    rows = [[InlineKeyboardButton(text=o, callback_data=data(p, "qa", k, n))] for n, o in enumerate(q["options"])]
+    rows.append([InlineKeyboardButton(text=t(p, "q_skip"), callback_data=data(p, "qa", k, QA_SKIP)),
+                 InlineKeyboardButton(text=t(p, "q_enough"), callback_data=data(p, "qa", k, QA_ENOUGH))])
+    await bot.send_message(p["chat_id"], t(p, "q", n=k + 1, total=len(questions), question=q["q"]),
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    if not p.get("awaiting") or str(p.get("awaiting")).startswith("question:"):  # don't take over a clip edit
+        await project.save(redis, p["id"], awaiting=f"question:{k}")
+
+
+async def answer_question(bot: Bot, redis: Redis, p: dict[str, Any], k: int, answer: str | None) -> None:
+    """An answer (None = skipped) to question k; then the next question."""
+    questions = p.get("questions") or []
+    if k != int(p.get("qi") or 0) or k >= len(questions):
+        return
+    answers = p.get("answers") or []
+    if answer:
+        answers.append({"q": questions[k]["q"], "a": answer[:300]})
+        log.info("Project %s question %s: %r -> %r", p["id"], k + 1, questions[k]["q"], answer)
+    await project.save(redis, p["id"], answers=answers, qi=k + 1, awaiting="")
+    await ask_next_question(bot, redis, await project.get(redis, p["id"]))
+
+
+async def stop_questions(bot: Bot, redis: Redis, p: dict[str, Any]) -> None:
+    await project.save(redis, p["id"], qi=len(p.get("questions") or []), awaiting="")
+    if p.get("answers"):
+        await bot.send_message(p["chat_id"], t(p, "q_thanks"))
 
 
 async def frame(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
     """Redraw (no change) or edit (with the user's change) one keyframe, then show the storyboard's buttons again."""
-    from app.worker import preview
     p = await project.get(redis, job["project"])
     if not p or p["status"] != "storyboard_ready":
         return
     i, change = job["index"], job.get("change", "")
     shot = p["shots"][i]
     await _status(bot, job, t(p, "frame_working", n=i + 1))
+    summary = ""
+    original_image = shot["image"].split(" Changed: ")[0]
+    changes = shot.get("changes", []) + [change] if change else []
+    if change:  # all their requests for this frame, as one clear command for the photo editor
+        try:
+            understood = await assistant.frame_change(cfg, original_image, p.get("idea", ""), changes,
+                                                      p.get("language") or "English")
+            log.info("Project %s frame %s changes %r -> %s", p["id"], i + 1, changes, understood)
+            change, summary = understood["edit"], understood["summary"]
+        except Exception as exc:
+            log.warning("No AI could rewrite the frame change, using it as typed: %r", exc)
+            change = ". ".join(changes)
     try:
-        if change:  # the user's change, on this frame
-            path = await _draw(cfg, p, i, shot["image"], change, project.keyframe(p, i))
+        if change:  # on the frame's original version, so tries don't pile up on each other
+            path = await _draw(cfg, p, i, original_image, change, Path(shot["keyframes"][0]))
         elif i == 0:  # drawn again the way it was made
             path = await _first_frame(cfg, p, shot["image"])
         else:
@@ -293,10 +387,15 @@ async def frame(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
         shots[i]["keyframes"].append(str(path))
         shots[i]["current"] = len(shots[i]["keyframes"]) - 1
         if change:
-            shots[i]["image"] = f"{shots[i]['image']} Changed: {change}"
+            shots[i]["image"] = f"{original_image} Changed: {change}"
+            shots[i]["changes"] = changes[-6:]
+        else:  # a plain redraw starts over from the plan: earlier requests no longer apply
+            shots[i]["image"] = original_image
+            shots[i]["changes"] = []
         await project.save(redis, p["id"], shots=shots)
-        await bot.send_photo(p["chat_id"], FSInputFile(await asyncio.to_thread(preview, path)),
-                             caption=t(p, "frame_done", n=i + 1))
+        text = t(p, "frame_done", n=i + 1) + (f"\n{t(p, 'frame_changed', summary=summary)}" if summary else "")
+        await bot.send_photo(p["chat_id"], FSInputFile(await asyncio.to_thread(numbered, path, i + 1)),
+                             caption=text[:1000])
         await _delete(bot, p["chat_id"], job["status_message_id"])
     if p.get("control_id"):  # the old panel loses its buttons; a new one comes under the new frame
         try:
@@ -325,15 +424,19 @@ async def make_clip(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
         return
     i, run = job["index"], job["run"]
     try:
-        if job.get("image_change"):  # the change needs a different first frame: edit the keyframe first
-            path = await _draw(cfg, p, i, p["shots"][i]["image"], job["image_change"], project.keyframe(p, i))
-            shots = p["shots"]
-            shots[i]["keyframes"].append(str(path))
-            shots[i]["current"] = len(shots[i]["keyframes"]) - 1
-            shots[i]["image"] = f"{shots[i]['image']} Changed: {job['image_change']}"
-            await project.save(redis, p["id"], shots=shots)
-            p = await project.get(redis, p["id"])
+        await project.save(redis, p["id"], started=i)
+        if i > 0:  # one continuous take: this part starts from the last frame of the part before it
+            p = await _start_from_previous(cfg, redis, p, i)
         motion = job.get("motion") or (project.clip(p, i) or {}).get("motion") or p["shots"][i]["motion"]
+        if job.get("image_change"):  # everything comes from the base photo, so a look change goes in the motion
+            motion = f"{motion} {job['image_change']}"
+        if job["mode"] == "gen" and i > 0 and p.get("answers"):
+            try:
+                previous = (project.clip(p, i - 1) or {}).get("motion") or p["shots"][i - 1]["motion"]
+                motion = await assistant.detail_motion(cfg, p.get("idea", ""), motion, previous, p["answers"])
+                log.info("Project %s part %s motion with the answers: %s", p["id"], i + 1, motion)
+            except Exception as exc:
+                log.warning("Couldn't use the answers for part %s: %r", i + 1, exc)
         dest = project.next_name(cfg, p["id"], "clip", i, ".mp4")
         stop = threading.Event()
 
@@ -372,8 +475,8 @@ async def make_clip(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
                 p = await project.bump(redis, p["id"], status="review")
             else:  # keep going by default: the next clip goes in the video line right away
                 await jobs.enqueue(redis, clip_job(p, nxt))
-        else:  # an edited clip: back to where the user was (paused or review)
-            p = await project.bump(redis, p["id"], status=p.get("prev") or "paused", prev="", editing_index="")
+        else:  # an edited clip: the parts after it are made again from its new ending
+            p = await redo_later(redis, p, i, p.get("prev") or "paused")
         merged = await asyncio.to_thread(project.merge, cfg, p)
         await show_video(bot, redis, p, merged)
     except Exception:
@@ -383,6 +486,41 @@ async def make_clip(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
             back = "paused" if p["status"] == "generating" else (p.get("prev") or "paused")
             p = await project.bump(redis, p["id"], run=True, status=back, prev="", editing_index="")
             await refresh(bot, p, text="⚠️ " + t(p, "clip_failed") + "\n\n" + caption(p))
+
+
+def _last_frame(video: Path, dest: Path) -> None:
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-sseof", "-0.5", "-i", str(video), "-update", "1",
+                    "-q:v", "1", str(dest)], check=True)
+    if not dest.exists():
+        raise RuntimeError(f"no last frame from {video.name}")
+
+
+async def _start_from_previous(cfg: Config, redis: Redis, p: dict[str, Any], i: int) -> dict[str, Any]:
+    """Part i's start picture: the last frame of part i-1 (its current version), saved as startNN_vK.png."""
+    previous = project.clip_path(p, i - 1)
+    if not previous or not previous.exists():
+        raise RuntimeError(f"part {i} isn't finished, so part {i + 1} has nothing to continue from")
+    dest = project.next_name(cfg, p["id"], "start", i, ".png")
+    await asyncio.to_thread(_last_frame, previous, dest)
+    shots = p["shots"]
+    shots[i]["keyframes"].append(str(dest))
+    shots[i]["current"] = len(shots[i]["keyframes"]) - 1
+    await project.save(redis, p["id"], shots=shots)
+    return await project.get(redis, p["id"])
+
+
+async def redo_later(redis: Redis, p: dict[str, Any], i: int, back: str) -> dict[str, Any]:
+    """Part i changed (edited, redone or another version picked). The parts after it started from its old
+    ending, so they're dropped and made again: right away if the user was reviewing the whole video, or when
+    they press Continue if it was paused."""
+    later = [j for j in project.finished(p) if j > i]
+    await project.drop_clips(redis, p["id"], later)
+    if later and back == "review":
+        p = await project.bump(redis, p["id"], run=True, status="generating", prev="", editing_index="")
+        await jobs.enqueue(redis, clip_job(p, i + 1))
+        log.info("Project %s: part %s changed, making parts %s again", p["id"], i + 1, [j + 1 for j in later])
+        return p
+    return await project.bump(redis, p["id"], status=back, prev="", editing_index="")
 
 
 async def process(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:

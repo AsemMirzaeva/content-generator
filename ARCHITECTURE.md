@@ -31,7 +31,10 @@ Three ideas shape the design:
 ```mermaid
 flowchart LR
     user(["User"]) <--> tg["Telegram"]
-    tg <--> bot
+    tg -->|updates| gw["Gateway<br/>gateway.py"]
+    gw --> mq[["RabbitMQ<br/>telegram.updates queue"]]
+    mq --> bot
+    bot -->|replies| tg
 
     subgraph process["One Python process (main.py)"]
         bot["Bot handlers<br/>bot.py"]
@@ -61,7 +64,9 @@ flowchart LR
 
 | File | Responsibility |
 |---|---|
-| `main.py` | Loads settings, checks Redis, starts the bot and 3 workers, sets the Telegram command menu |
+| `main.py` | Loads settings, checks Redis and RabbitMQ, starts the bot and 3 workers, sets the Telegram command menu |
+| `gateway.py` | Reads Telegram updates and puts them in RabbitMQ (its own process) |
+| `app/updates.py` | The RabbitMQ side: the gateway loop, and reading updates into the dispatcher |
 | `app/config.py` | Reads `.env` into one read-only `Config` object |
 | `app/bot.py` | All Telegram handlers: commands, buttons, uploads, typed messages; creates jobs |
 | `app/assistant.py` | The conversation AI: instructions, model order, answer clean-up; also looks at photos (describe, caption, motion) |
@@ -101,17 +106,19 @@ Most modules also use `config.py` and `presets.py`. `bot.py` imports a few share
 
 ## 3. Processes and concurrency
 
-Everything runs in **one process on one asyncio event loop**. Slow blocking calls (Gradio, FFmpeg, ComfyUI) run in threads.
+Two processes. **`gateway.py`** only long-polls Telegram (no public address or webhook needed) and puts each update, as Telegram's raw JSON, in the durable RabbitMQ queue `contentgenerator.telegram.updates`. **`main.py`** does all the bot work on one asyncio event loop; slow blocking calls (Gradio, FFmpeg, ComfyUI) run in threads. Replies go from `main.py` straight to Telegram. With `TELEGRAM_VIA=polling`, `main.py` reads Telegram itself and the gateway and RabbitMQ aren't used.
 
 | Task | Count | Takes from | Why |
 |---|---|---|---|
-| Telegram polling | 1 | Telegram | No public address or webhook needed |
+| Gateway (`gateway.py`) | 1 | Telegram | A Redis lock (`contentgenerator:gateway`) stops a second copy, which would get 409 errors |
+| Update reader (`main.py`) | up to 32 updates at once | RabbitMQ | Like aiogram's own polling, each update is handled in its own task |
 | Photo worker | 2 | `contentgenerator:jobs` | Online services can work in parallel |
 | Video worker | 1 | `contentgenerator:jobs:video` | A video needs nearly all of the 16 GB graphics card |
 | Warm-up | once | - | Loads the local chat model at startup |
 
 - **Two queues** mean a photo never waits behind a video that takes several minutes.
 - **The graphics card is reserved for video.** Local Ollama runs on the CPU (`num_gpu: 0`), and its model is unloaded before each ComfyUI job.
+- **Nothing is lost while `main.py` restarts.** The gateway moves Telegram's offset past an update only after RabbitMQ confirmed storing it, and `main.py` acknowledges an update only after its handler finished, so one cut off by a restart is handled again. Duplicates are skipped by `update_id` (Redis key `update:<id>`: the run handling it, then `done` for a day).
 - **Run only one copy of the bot.** The Gemini request counter, the Hugging Face pause and the ComfyUI status are kept in memory.
 
 ## 4. Workflows
@@ -349,6 +356,8 @@ All keys start with `contentgenerator:`. Chat keys end with the chat ID.
 |---|---|---|
 | `jobs` | Queue: photos and edits | Until taken |
 | `jobs:video` | Queue: videos | Until taken |
+| `update:<update_id>` | Telegram update being handled, then `done` (skips duplicates) | 1 hour, then 1 day |
+| `gateway` | The running gateway's lock | 60 s, renewed |
 | `chat:<id>` | Conversation, last 30 messages | 2 days |
 | `brief:<id>` | Choices for the post being discussed | 2 days |
 | `options:<id>` | The AI's last answer buttons | 2 days |
@@ -405,8 +414,8 @@ flowchart TD
 flowchart LR
     A["start.bat"] --> B{".env exists?"}
     B -->|no| X["Stop with a message"]
-    B -->|yes| C["Redis service"] --> D["Ollama"] --> E["ComfyUI, minimized"] --> F["main.py"]
-    F --> G["Check Redis"] --> H["Set the menu,<br/>start 3 workers"] --> I["Telegram polling"]
+    B -->|yes| C["Redis service"] --> R["RabbitMQ service"] --> D["Ollama"] --> E["ComfyUI, minimized"] --> W["gateway.py, minimized"] --> F["main.py"]
+    F --> G["Check Redis<br/>and RabbitMQ"] --> H["Set the menu,<br/>start 3 workers"] --> I["Read updates<br/>from RabbitMQ"]
 ```
 
 Each service is started only if it isn't already running.
@@ -420,6 +429,8 @@ Each service is started only if it isn't already running.
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` | Optional | Backup photos |
 | `OLLAMA_CLOUD_MODEL` | Optional | Second conversation AI |
 | `GEMINI_MODEL`, `GEMINI_RPM_BUDGET` | Has default | Gemini model and requests per minute |
+| `TELEGRAM_VIA` | Has default | `rabbitmq` (gateway + queue) or `polling` (`main.py` reads Telegram itself) |
+| `RABBITMQ_URL` | Has default | `amqp://guest:guest@127.0.0.1:5672/`; the `guest` account works only from this PC |
 | `REDIS_URL`, `OLLAMA_URL`, `COMFY_URL` | Has default | Local service addresses; an empty `COMFY_URL` turns local video off |
 | `OLLAMA_MODEL`, `IMAGE_SPACE`, `EDIT_SPACE`, `VIDEO_SPACE` | Has default | Models and Spaces |
 

@@ -34,7 +34,7 @@ KEEP_SECONDS = 7 * 24 * 3600
 MAX_SECONDS = 30
 MIN_SECONDS = 3
 LENGTH_BUTTONS = (3, 5, 10, 30)
-JSON_FIELDS = ("shots", "lengths")
+JSON_FIELDS = ("shots", "lengths", "questions", "answers")
 
 
 # Styles asked with buttons after the description: key -> (what the image AI is told, button per language).
@@ -103,7 +103,7 @@ async def get(redis: Redis, pid: str) -> dict[str, Any] | None:
         if key in JSON_FIELDS or key.startswith("clip:"):
             p[key] = json.loads(value)
         elif key in ("chat_id", "ver", "run", "seconds", "message_id", "control_id", "want_seconds"):
-            p[key] = int(value)
+            p[key] = int(value) if value else 0
         else:
             p[key] = value
     return p
@@ -117,6 +117,12 @@ async def save(redis: Redis, pid: str, **fields: Any) -> None:
     key = KEY.format(pid=pid)
     await redis.hset(key, mapping=data)
     await redis.expire(key, KEEP_SECONDS)
+
+
+async def drop_clips(redis: Redis, pid: str, indexes: list[int]) -> None:
+    """Forget clips (their files stay on disk): they started from an ending that has changed."""
+    if indexes:
+        await redis.hdel(KEY.format(pid=pid), *(f"clip:{i}" for i in indexes))
 
 
 async def bump(redis: Redis, pid: str, run: bool = False, **fields: Any) -> dict[str, Any]:
@@ -215,8 +221,16 @@ TEXTS = {
         "style": "🎨 Which style?\nTap one, or type your own (for example «watercolor»).",
         "len_btn": "{n} s",
         "bad_length": "⚠️ The length must be from 3 to 30 seconds. Type a number from 3 to 30, or tap a button.",
-        "plan": "👍 {seconds} seconds.\n🎨 First I'll draw the key frames for you to check. "
-                "No video is made before you approve them.",
+        "plan": "👍 {seconds} seconds. 🎬 Starting the video now.",
+        "q_intro": "💬 While I'm making it, a few questions to make the next parts better. "
+                   "Tap an answer, type your own, or skip.",
+        "q": "❓ {n}/{total}. {question}",
+        "q_skip": "⏭ Skip",
+        "q_enough": "✅ Enough questions",
+        "q_thanks": "👍 Thanks! I'll use your answers in the next parts.",
+        "chunks": "ℹ️ The video is made in parts of 3-5 seconds, each continuing from the end of the one before. "
+                  "Small jumps can show where parts meet.",
+        "later_redo": "The parts after it will be made again, so the video stays one smooth shot.",
         "planning": "✍️ Planning the shots…",
         "drawing": "🎨 Drawing the frames: {done} of {count}…",
         "no_plan": "⚠️ I couldn't plan the shots right now (no AI answered). Send your description again in a minute.",
@@ -232,10 +246,11 @@ TEXTS = {
         "write_frame": "✏️ Write what to change in frame {n}.\nFor example: «make her coat red»",
         "frame_working": "🎨 Frame {n}: working on it…",
         "frame_done": "🎞 Frame {n} (new)",
+        "frame_changed": "✏️ I changed: {summary}",
         "frame_failed": "Frame {n} couldn't be redrawn right now; the old one stays. Try again in a minute.",
         "clip_failed": "Something went wrong with this clip. Tap Continue to try again.",
-        "approved": "✅ Approved. Making the video clip by clip, about {minutes} min in total. "
-                    "You'll see it grow here after each clip.",
+        "approved": "🎬 Making the video part by part from your photo, about {minutes} min in total. "
+                    "You'll see it grow here after each part.",
         "making": "🎬 Making the video…",
         "progress": "🎬 {done} of {total} seconds ready, making the rest now.\n"
                     "Tap ❌ to stop: what's finished is kept.",
@@ -269,8 +284,16 @@ TEXTS = {
         "style": "🎨 Какой стиль?\nНажмите или напишите свой (например, «акварель»).",
         "len_btn": "{n} с",
         "bad_length": "⚠️ Длина — от 3 до 30 секунд. Напишите число от 3 до 30 или нажмите кнопку.",
-        "plan": "👍 Видео на {seconds} с.\n🎨 Сначала я нарисую ключевые кадры, чтобы вы проверили. "
-                "Видео не делается, пока вы их не одобрите.",
+        "plan": "👍 Видео на {seconds} с. 🎬 Начинаю делать видео.",
+        "q_intro": "💬 Пока я делаю видео, несколько вопросов, чтобы следующие части были лучше. "
+                   "Нажмите ответ, напишите свой или пропустите.",
+        "q": "❓ {n}/{total}. {question}",
+        "q_skip": "⏭ Пропустить",
+        "q_enough": "✅ Хватит вопросов",
+        "q_thanks": "👍 Спасибо! Я учту ваши ответы в следующих частях.",
+        "chunks": "ℹ️ Видео создаётся частями по 3-5 секунд, каждая продолжает конец предыдущей. "
+                  "На стыках частей возможны небольшие скачки.",
+        "later_redo": "Части после неё будут сделаны заново, чтобы видео оставалось одним плавным кадром.",
         "planning": "✍️ Планирую сцены…",
         "drawing": "🎨 Рисую кадры: {done} из {count}…",
         "no_plan": "⚠️ Сейчас не получилось спланировать сцены (ИИ не ответил). Пришлите описание ещё раз через минуту.",
@@ -286,10 +309,11 @@ TEXTS = {
         "write_frame": "✏️ Напишите, что изменить в кадре {n}.\nНапример: «сделай её пальто красным»",
         "frame_working": "🎨 Кадр {n}: работаю…",
         "frame_done": "🎞 Кадр {n} (новый)",
+        "frame_changed": "✏️ Что я изменил: {summary}",
         "frame_failed": "Кадр {n} сейчас не получилось перерисовать, остался старый. Попробуйте через минуту.",
         "clip_failed": "С этой сценой что-то пошло не так. Нажмите «Продолжить», чтобы попробовать снова.",
-        "approved": "✅ Одобрено. Делаю видео по сценам, всего примерно {minutes} мин. "
-                    "Видео будет расти здесь после каждой сцены.",
+        "approved": "🎬 Делаю видео по частям из вашего фото, всего примерно {minutes} мин. "
+                    "Видео будет расти здесь после каждой части.",
         "making": "🎬 Делаю видео…",
         "progress": "🎬 Готово {done} из {total} с, делаю остальное.\n"
                     "Нажмите ❌, чтобы остановить: готовое сохранится.",
@@ -323,8 +347,16 @@ TEXTS = {
         "style": "🎨 Qaysi uslub?\nTanlang yoki o'zingiz yozing (masalan, «akvarel»).",
         "len_btn": "{n} s",
         "bad_length": "⚠️ Uzunlik 3 dan 30 soniyagacha bo'lishi kerak. 3 dan 30 gacha son yozing yoki tugmani bosing.",
-        "plan": "👍 {seconds} soniya.\n🎨 Avval asosiy kadrlarni chizaman, siz tekshirasiz. "
-                "Ularni tasdiqlamaguningizcha video yaratilmaydi.",
+        "plan": "👍 {seconds} soniya. 🎬 Videoni boshlayapman.",
+        "q_intro": "💬 Video tayyorlanayotganda keyingi qismlar yaxshiroq bo'lishi uchun bir nechta savol. "
+                   "Javobni bosing, o'zingiznikini yozing yoki o'tkazib yuboring.",
+        "q": "❓ {n}/{total}. {question}",
+        "q_skip": "⏭ O'tkazib yuborish",
+        "q_enough": "✅ Savollar yetarli",
+        "q_thanks": "👍 Rahmat! Javoblaringizni keyingi qismlarda hisobga olaman.",
+        "chunks": "ℹ️ Video 3-5 soniyalik qismlarda yaratiladi, har biri oldingisining oxiridan davom etadi. "
+                  "Qismlar ulangan joyda kichik sakrashlar bo'lishi mumkin.",
+        "later_redo": "Undan keyingi qismlar qaytadan yaratiladi, shunda video bitta silliq kadr bo'lib qoladi.",
         "planning": "✍️ Sahnalarni rejalashtiryapman…",
         "drawing": "🎨 Kadrlarni chizyapman: {count} tadan {done} tasi…",
         "no_plan": "⚠️ Hozir sahnalarni rejalashtira olmadim (AI javob bermadi). Bir daqiqadan keyin tavsifni qayta yuboring.",
@@ -340,10 +372,11 @@ TEXTS = {
         "write_frame": "✏️ {n}-kadrda nimani o'zgartirish kerakligini yozing.\nMasalan: «paltosini qizil qil»",
         "frame_working": "🎨 {n}-kadr: ishlayapman…",
         "frame_done": "🎞 {n}-kadr (yangi)",
+        "frame_changed": "✏️ Nimani o'zgartirdim: {summary}",
         "frame_failed": "{n}-kadrni hozir qayta chizib bo'lmadi, eskisi qoldi. Bir daqiqadan keyin urinib ko'ring.",
         "clip_failed": "Bu sahnada xatolik yuz berdi. Qayta urinish uchun «Davom etish» ni bosing.",
-        "approved": "✅ Tasdiqlandi. Videoni sahnama-sahna yaratyapman, jami taxminan {minutes} daqiqa. "
-                    "Har bir sahnadan keyin video shu yerda uzayib boradi.",
+        "approved": "🎬 Videoni rasmingizdan qism-qism yaratyapman, jami taxminan {minutes} daqiqa. "
+                    "Har bir qismdan keyin video shu yerda uzayib boradi.",
         "making": "🎬 Videoni yaratyapman…",
         "progress": "🎬 {total} s dan {done} s tayyor, qolganini yaratyapman.\n"
                     "To'xtatish uchun ❌ ni bosing: tayyor qismi saqlanadi.",

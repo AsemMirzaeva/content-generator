@@ -137,6 +137,33 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
     def allowed(user_id: int | None) -> bool:
         return not cfg.allowed_user_ids or user_id in cfg.allowed_user_ids
 
+    # Photo scans started in the background the moment a photo arrives (chat id -> {"raw": path, "task": task}),
+    # so the description is ready by the time the user has tapped the buttons and typed.
+    scans: dict[int, dict] = {}
+
+    def start_scan(chat_id: int, raw: Path) -> None:
+        old = scans.pop(chat_id, None)
+        if old and not old["task"].done():
+            old["task"].cancel()  # a newer photo replaces it
+        scans[chat_id] = {"raw": str(raw), "task": asyncio.create_task(assistant.describe_photo(cfg, raw))}
+        log.info("Chat %s: scanning %s in the background", chat_id, raw.name)
+
+    async def scanned(chat_id: int, raw: Path, fallback: Path) -> str:
+        """The photo's description: the background scan's result (waiting for the rest if it isn't finished),
+        or, if there is none (e.g. the bot restarted), a scan now."""
+        scan = scans.get(chat_id)
+        if scan and scan["raw"] == str(raw):
+            started = time.monotonic()
+            try:
+                description = await scan["task"]
+            except (asyncio.CancelledError, Exception) as exc:
+                log.warning("Background scan failed, scanning again: %r", exc)
+            else:
+                log.info("Chat %s: background scan used (waited %.1f s)", chat_id, time.monotonic() - started)
+                if description:
+                    return description
+        return await assistant.describe_photo(cfg, fallback)
+
     async def queue_post(chat_id: int, turn: dict, history: list[dict[str, str]], brief: list[dict]) -> str:
         preset = PRESETS.get(turn["format"]) or PRESETS[DEFAULT_PRESET]
         status = await bot.send_message(chat_id, f"⏳ {preset.label}: in the queue…")
@@ -362,7 +389,7 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         await memory.save_last(redis, chat_id, {
             "id": path.stem, "idea": "the user's own photo", "preset": preset.key, "image_prompt": "",
             "caption": "", "image_path": str(path), "uploaded": True, "resolution": resolution, "fresh": True,
-            "description": await assistant.describe_photo(cfg, path),  # the chat AI can't see the photo
+            "description": await scanned(chat_id, raw, path),  # the chat AI can't see the photo
             "brief": [{"key": "format", "label": menu.text(language, "format"), "value": preset.label}]})
         await conversation.clear_upload(redis, chat_id)  # its platform buttons stop working
         log.info("Chat %s typed after sending a photo: working on %s", chat_id, path.name)
@@ -594,6 +621,7 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         raw = cfg.output_dir / f"upload_{chat_id}_{photo.file_unique_id}{suffix}"
         await bot.download(photo, destination=raw)
         await fresh_start(chat_id)  # a new photo: everything starts from scratch, about this photo
+        start_scan(chat_id, raw)  # meanwhile the user answers the buttons below
         language = await conversation.get_language(redis, chat_id)
         kb = InlineKeyboardBuilder()
         for code, button in PLATFORM_BUTTONS.items():
@@ -658,7 +686,7 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         path = await asyncio.to_thread(image_gen.prepare_upload, cfg, raw, resolution, preset.key)
         post = {"id": path.stem, "idea": "the user's own photo", "preset": preset.key, "image_prompt": "",
                 "caption": "", "image_path": str(path), "uploaded": True, "resolution": resolution, "fresh": True,
-                "description": await assistant.describe_photo(cfg, path),
+                "description": await scanned(chat_id, raw, path),
                 "brief": [{"key": "format", "label": menu.text(language, "format"), "value": preset.label}]}
         await conversation.reset(redis, chat_id)
 
