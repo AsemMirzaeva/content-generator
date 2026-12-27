@@ -40,6 +40,8 @@ class Config:
     # Backup image generator (Cloudflare Workers AI), used when Hugging Face fails. Optional.
     cloudflare_account_id: str | None = None
     cloudflare_api_token: str | None = None
+    # Pexels (free stock photos): offers real photos as a video's start picture. Optional.
+    pexels_api_key: str | None = None
     output_dir: Path = PROJECT_DIR / "outputs"
     # Telegram user IDs allowed to use the bot. Empty = anyone who finds the bot.
     allowed_user_ids: frozenset[int] = field(default_factory=frozenset)
@@ -72,6 +74,7 @@ def load_config() -> Config:
         comfy_url=os.getenv("COMFY_URL", Config.comfy_url).strip().rstrip("/"),
         cloudflare_account_id=os.getenv("CLOUDFLARE_ACCOUNT_ID") or None,
         cloudflare_api_token=os.getenv("CLOUDFLARE_API_TOKEN") or None,
+        pexels_api_key=(os.getenv("PEXELS_API_KEY") or "").strip() or None,
         allowed_user_ids=_int_set(os.getenv("ALLOWED_USER_IDS", "")),
     )
     if cfg.telegram_via not in ("rabbitmq", "polling"):

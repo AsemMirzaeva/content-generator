@@ -34,7 +34,7 @@ KEEP_SECONDS = 7 * 24 * 3600
 MAX_SECONDS = 30
 MIN_SECONDS = 3
 LENGTH_BUTTONS = (3, 5, 10, 30)
-JSON_FIELDS = ("shots", "lengths", "questions", "answers")
+JSON_FIELDS = ("shots", "lengths", "stock")
 
 
 # Styles asked with buttons after the description: key -> (what the image AI is told, button per language).
@@ -222,12 +222,6 @@ TEXTS = {
         "len_btn": "{n} s",
         "bad_length": "⚠️ The length must be from 3 to 30 seconds. Type a number from 3 to 30, or tap a button.",
         "plan": "👍 {seconds} seconds. 🎬 Starting the video now.",
-        "q_intro": "💬 While I'm making it, a few questions to make the next parts better. "
-                   "Tap an answer, type your own, or skip.",
-        "q": "❓ {n}/{total}. {question}",
-        "q_skip": "⏭ Skip",
-        "q_enough": "✅ Enough questions",
-        "q_thanks": "👍 Thanks! I'll use your answers in the next parts.",
         "chunks": "ℹ️ The video is made in parts of 3-5 seconds, each continuing from the end of the one before. "
                   "Small jumps can show where parts meet.",
         "later_redo": "The parts after it will be made again, so the video stays one smooth shot.",
@@ -252,6 +246,10 @@ TEXTS = {
         "approved": "🎬 Making the video part by part from your photo, about {minutes} min in total. "
                     "You'll see it grow here after each part.",
         "making": "🎬 Making the video…",
+        "stock_pick": "🖼 Pick the start picture: real photos from Pexels (above). The video starts from it.\n"
+                      "Or tap 🎨 and the AI draws one from your description.",
+        "stock_credit": "📷 Photos from Pexels:",
+        "stock_ai": "🎨 Draw it with AI",
         "progress": "🎬 {done} of {total} seconds ready, making the rest now.\n"
                     "Tap ❌ to stop: what's finished is kept.",
         "stop": "❌ Stop",
@@ -285,12 +283,6 @@ TEXTS = {
         "len_btn": "{n} с",
         "bad_length": "⚠️ Длина — от 3 до 30 секунд. Напишите число от 3 до 30 или нажмите кнопку.",
         "plan": "👍 Видео на {seconds} с. 🎬 Начинаю делать видео.",
-        "q_intro": "💬 Пока я делаю видео, несколько вопросов, чтобы следующие части были лучше. "
-                   "Нажмите ответ, напишите свой или пропустите.",
-        "q": "❓ {n}/{total}. {question}",
-        "q_skip": "⏭ Пропустить",
-        "q_enough": "✅ Хватит вопросов",
-        "q_thanks": "👍 Спасибо! Я учту ваши ответы в следующих частях.",
         "chunks": "ℹ️ Видео создаётся частями по 3-5 секунд, каждая продолжает конец предыдущей. "
                   "На стыках частей возможны небольшие скачки.",
         "later_redo": "Части после неё будут сделаны заново, чтобы видео оставалось одним плавным кадром.",
@@ -315,6 +307,10 @@ TEXTS = {
         "approved": "🎬 Делаю видео по частям из вашего фото, всего примерно {minutes} мин. "
                     "Видео будет расти здесь после каждой части.",
         "making": "🎬 Делаю видео…",
+        "stock_pick": "🖼 Выберите первый кадр: настоящие фото с Pexels (выше). Видео начнётся с него.\n"
+                      "Или нажмите 🎨, и ИИ нарисует кадр по вашему описанию.",
+        "stock_credit": "📷 Фото с Pexels:",
+        "stock_ai": "🎨 Нарисовать ИИ",
         "progress": "🎬 Готово {done} из {total} с, делаю остальное.\n"
                     "Нажмите ❌, чтобы остановить: готовое сохранится.",
         "stop": "❌ Стоп",
@@ -348,12 +344,6 @@ TEXTS = {
         "len_btn": "{n} s",
         "bad_length": "⚠️ Uzunlik 3 dan 30 soniyagacha bo'lishi kerak. 3 dan 30 gacha son yozing yoki tugmani bosing.",
         "plan": "👍 {seconds} soniya. 🎬 Videoni boshlayapman.",
-        "q_intro": "💬 Video tayyorlanayotganda keyingi qismlar yaxshiroq bo'lishi uchun bir nechta savol. "
-                   "Javobni bosing, o'zingiznikini yozing yoki o'tkazib yuboring.",
-        "q": "❓ {n}/{total}. {question}",
-        "q_skip": "⏭ O'tkazib yuborish",
-        "q_enough": "✅ Savollar yetarli",
-        "q_thanks": "👍 Rahmat! Javoblaringizni keyingi qismlarda hisobga olaman.",
         "chunks": "ℹ️ Video 3-5 soniyalik qismlarda yaratiladi, har biri oldingisining oxiridan davom etadi. "
                   "Qismlar ulangan joyda kichik sakrashlar bo'lishi mumkin.",
         "later_redo": "Undan keyingi qismlar qaytadan yaratiladi, shunda video bitta silliq kadr bo'lib qoladi.",
@@ -378,6 +368,10 @@ TEXTS = {
         "approved": "🎬 Videoni rasmingizdan qism-qism yaratyapman, jami taxminan {minutes} daqiqa. "
                     "Har bir qismdan keyin video shu yerda uzayib boradi.",
         "making": "🎬 Videoni yaratyapman…",
+        "stock_pick": "🖼 Boshlang'ich rasmni tanlang: Pexels'dagi haqiqiy suratlar (yuqorida). Video shundan boshlanadi.\n"
+                      "Yoki 🎨 ni bosing, AI tavsifingiz bo'yicha chizib beradi.",
+        "stock_credit": "📷 Pexels suratlari:",
+        "stock_ai": "🎨 AI chizsin",
         "progress": "🎬 {total} s dan {done} s tayyor, qolganini yaratyapman.\n"
                     "To'xtatish uchun ❌ ni bosing: tayyor qismi saqlanadi.",
         "stop": "❌ To'xtatish",

@@ -22,7 +22,8 @@ Then you write what to change, and it edits **that same photo** instead of makin
 - **Commands:** `/start` welcome and language choice, `/new` starts over, `/preferences` shows saved preferences, `/language` changes the language, `/help` explains the bot.
 
 - **Videos on this PC's graphics card:** Wan 2.2 runs in ComfyUI on the local GPU (`start.bat` starts it); the online Space is the backup when ComfyUI isn't running.
-- **Videos, 3–30 seconds, one continuous shot from your photo:** start from New post → Video → size, from your own photo (Make a video), or just type «a 15 second video of…». The bot asks the length right after the size, then the description and the style. No frames to approve: the video starts at once. Part 1 (3–4 s) is made from your photo; every next part continues from the last moment of the part before, so it plays as one smooth shot. Without a photo, one start picture is drawn from the description. While the video is made, the bot asks up to 10 detail questions one at a time (tap an answer, type your own or skip); the answers shape the parts not made yet. The video in the chat grows after every part. ❌ Stop pauses (finished parts are kept): then ✏️ Edit a part, ▶️ Continue or 🗑 Cancel. At the end: 🔄 Redo a part (old versions are kept) or ✅ Finish, which sends the caption and saves the video to History. Changing a part remakes the parts after it, so the shot stays smooth.
+- **Questions before every photo and video:** after the topic, 10 built-in questions (style, time of day, weather, colours, mood, other people; for videos speed, camera, how much happens and the ending; for photos framing, background, lighting and space for text) take turns with up to 10 questions the AI writes about this topic (or about your photo, once the AI has looked at it). The built-in ones use no AI, so they come instantly and cover the time the AI needs to think. Tap an answer, type your own, ⏭ Skip, or ✅ Enough to start. With your own photo, ‹Keep as in my photo› is the first choice; other times of day, weather or colours change the photo before the video starts.
+- **Videos, 3–30 seconds, one continuous shot from your photo:** start from New post → Video → size, from your own photo (Make a video), or just type «a 15 second video of…». The bot asks the length right after the size, then the description, then the questions (below). No frames to approve: the video starts right after the questions. Part 1 (3–4 s) is made from your photo; every next part continues from the last moment of the part before, so it plays as one smooth shot. Without a photo, the bot shows 4 real photos from Pexels to pick the start picture from (if `PEXELS_API_KEY` is set), or 🎨 the AI draws one from the description. The video in the chat grows after every part. ❌ Stop pauses (finished parts are kept): then ✏️ Edit a part, ▶️ Continue or 🗑 Cancel. At the end: 🔄 Redo a part (old versions are kept) or ✅ Finish, which sends the caption and saves the video to History. Changing a part remakes the parts after it, so the shot stays smooth.
 
 ## Formats
 
@@ -111,6 +112,7 @@ GEMINI_RPM_BUDGET=12         # Gemini requests per minute; from the next one on,
 OLLAMA_CLOUD_MODEL=gemma4:31b-cloud   # needs `ollama signin`; leave empty to go straight to the local model
 CLOUDFLARE_ACCOUNT_ID=       # backup image generator, used when Hugging Face fails
 CLOUDFLARE_API_TOKEN=        # token with the Workers AI permission
+PEXELS_API_KEY=              # optional: free key from pexels.com/api, real photos as video start pictures
 REDIS_URL=redis://localhost:6379/0
 TELEGRAM_VIA=rabbitmq        # rabbitmq: gateway.py queues Telegram updates; polling: main.py reads Telegram itself
 RABBITMQ_URL=amqp://guest:guest@127.0.0.1:5672/
@@ -151,7 +153,9 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 | `app/image_gen.py` | Z-Image Turbo (new photos) and FLUX.1 Kontext (edits); FLUX.1 schnell on Cloudflare as the backup |
 | `app/worker.py` | Processes queued jobs: new posts and edits |
 | `app/project.py` | Storyboard videos: project state in Redis, length splitting, joining clips, texts |
-| `app/project_worker.py` | Videos: planning the parts and the detail questions, making each part from the previous part's last frame, the video's buttons |
+| `app/project_worker.py` | Videos: planning the parts from the description and answers, making each part from the previous part's last frame, the video's buttons |
+| `app/stock.py` | Pexels: real stock photos offered as a video's start picture (photographers credited) |
+| `app/interview.py` | The questions before a photo or video: 10 built-in ones (three languages) taking turns with the AI's |
 | `app/project_bot.py` | Storyboard videos: description, length, Stop / Continue / Cancel, editing and redoing clips |
 | `app/jobs.py` | Redis job queues: one line for videos, one for photos and edits |
 | `app/memory.py` | Remembers each chat's last post |
@@ -177,6 +181,8 @@ The bot runs while this process runs. Generated images are saved in `outputs/`.
 - [ ] Personal Flux LoRA (your face or brand style)
 - [ ] Voice-over (F5-TTS / XTTS) and subtitles (Whisper)
 - [x] Reels and Shorts videos from the photo: Wan 2.2 on this PC's graphics card through ComfyUI (Wan 2.2 14B FP8: about 2.5 min for a 3 s video), then the Hugging Face Space, then an FFmpeg zoom. New post asks the size with buttons, for photos and videos (1:1, 16:9, 4:3, 9:16 or 3:4), and the photo is generated in that size, so nothing is cut. Under the first frame, size buttons make the photo again in another size. Uploaded photos keep their own shape (nearest generator size). Then the bot asks the length (3 or 5 seconds, with a warning about time and the free limit and the video size), then asks if anything should be added; the video starts only after 🎬 Create video.
-- [x] Videos up to 30 s: one continuous shot from the user's photo, part by part on the graphics card, detail questions while it's made, Stop / Continue / Edit / Redo
+- [x] Videos up to 30 s: one continuous shot from the user's photo, part by part on the graphics card, questions before it starts, Stop / Continue / Edit / Redo
+- [x] Questions before every photo and video: built-in questions taking turns with AI questions about the topic or photo
+- [x] Real start pictures for videos from Pexels (pick one of 4, or let the AI draw)
 - [ ] Music and subtitles after ✅ Finish
 - [ ] Talking avatar from a photo (LivePortrait)

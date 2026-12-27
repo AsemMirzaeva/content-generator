@@ -71,6 +71,8 @@ flowchart LR
 | `app/bot.py` | All Telegram handlers: commands, buttons, uploads, typed messages; creates jobs |
 | `app/assistant.py` | The conversation AI: instructions, model order, answer clean-up; also looks at photos (describe, caption, motion) |
 | `app/menu.py` | Bot texts and button questions in English, Russian and Uzbek |
+| `app/stock.py` | Pexels search and download: real photos offered as a video's start picture |
+| `app/interview.py` | Questions before a photo or video: built-in ones taking turns with AI-written ones |
 | `app/presets.py` | The six formats and the five selectable sizes |
 | `app/conversation.py` | Short-lived chat state in Redis, plus preferences and language |
 | `app/memory.py` | The current post and the history of the last 10 |
@@ -139,7 +141,7 @@ flowchart TD
 
 ### 4.2 New post with buttons
 
-The questions are fixed and use no AI, so they are instant and cost no requests. The AI joins when the user types something or taps Create.
+Updated 27 Dec 2026: after the topic (a button or typed), `app/interview.py` asks 10 built-in questions (no AI, instant) taking turns with up to 10 questions the AI writes about the topic, then the AI writes the photo from the answers. Videos use the same questions (built-in set for video) before planning. The diagram below shows the older style and mood steps.
 
 ```mermaid
 flowchart TD
@@ -427,6 +429,7 @@ Each service is started only if it isn't already running.
 | `GEMINI_API_KEY` | Recommended | Main conversation AI |
 | `HF_TOKEN` | Recommended | More free Hugging Face quota |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` | Optional | Backup photos |
+| `PEXELS_API_KEY` | Optional | Real Pexels photos offered as a video's start picture; without it the AI draws it |
 | `OLLAMA_CLOUD_MODEL` | Optional | Second conversation AI |
 | `GEMINI_MODEL`, `GEMINI_RPM_BUDGET` | Has default | Gemini model and requests per minute |
 | `TELEGRAM_VIA` | Has default | `rabbitmq` (gateway + queue) or `polling` (`main.py` reads Telegram itself) |

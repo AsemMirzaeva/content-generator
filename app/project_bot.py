@@ -11,29 +11,49 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from aiogram.utils.chat_action import ChatActionSender
 from redis.asyncio import Redis
 
-from app import assistant, jobs, memory, menu, project
+from app import assistant, interview, jobs, memory, menu, project
 from app.config import Config
+from app.interview import Interview
 from app.presets import PRESETS
 from app.project import t
-from app.project_worker import (LIVE, PREFIX, QA_ENOUGH, QA_SKIP, answer_question, clip_job, data, keyboard,
-                                picker, redo_later, refresh, show_video, stop_questions, versions_picker)
+from app.project_worker import (LIVE, PREFIX, clip_job, data, keyboard, picker, redo_later, refresh, show_video,
+                                versions_picker)
 
 log = logging.getLogger(__name__)
 
 
 class ProjectBot:
-    def __init__(self, bot: Bot, redis: Redis, cfg: Config) -> None:
+    def __init__(self, bot: Bot, redis: Redis, cfg: Config, questions: Interview) -> None:
         self.bot, self.redis, self.cfg = bot, redis, cfg
+        self.questions = questions
+        questions.handlers["video"] = self.questions_done
+        self.scans: dict[str, asyncio.Task] = {}  # project -> the photo scan still running
         self.router = Router()
         self.router.callback_query.register(self.button, F.data.startswith(PREFIX))
 
     # ---- start and typed answers --------------------------------------------------------------------------
 
     async def start(self, chat_id: int, language: str | None, preset_key: str, resolution: str, idea: str = "",
-                    first_frame: str = "", photo: str = "", seconds: int = 0) -> None:
-        """Start a video project: length -> description -> style -> storyboard, asking only for what isn't
-        given. first_frame: a photo that becomes shot 1's frame."""
+                    first_frame: str = "", photo: str = "", seconds: int = 0,
+                    scan: asyncio.Task | None = None) -> None:
+        """Start a video project: length -> description -> questions -> storyboard, asking only for what isn't
+        given. first_frame: a photo that becomes shot 1's frame; scan: its description, still being made."""
         pid = await project.create(self.redis, chat_id, preset_key, resolution, language, first_frame, photo)
+        if scan is not None:
+            self.scans[pid] = scan
+
+            async def keep_description() -> None:
+                try:
+                    description = await scan
+                except Exception as exc:
+                    log.warning("Photo scan of project %s failed: %r", pid, exc)
+                    return
+                finally:
+                    self.scans.pop(pid, None)
+                if description:
+                    await project.save(self.redis, pid, photo=description)
+
+            asyncio.create_task(keep_description())
         log.info("Chat %s started video project %s (%s, %s, photo: %s)", chat_id, pid, preset_key, resolution,
                  bool(first_frame))
         p = await project.bump(self.redis, pid, idea=idea[:1500],
@@ -41,18 +61,34 @@ class ProjectBot:
         await self.next_step(p)
 
     async def next_step(self, p: dict) -> None:
-        """Ask for the first thing still missing (length, then description, then style); with all three, plan."""
+        """Ask for the first thing still missing (length, then description, then the questions); then plan."""
         if not p.get("want_seconds"):
             p = await project.bump(self.redis, p["id"], awaiting="length")
             await self.ask_length(p)
         elif not p.get("idea"):
             await project.bump(self.redis, p["id"], awaiting="describe")
             await self.bot.send_message(p["chat_id"], t(p, "describe_photo" if p.get("first_frame") else "describe"))
-        elif not p.get("style"):
-            p = await project.bump(self.redis, p["id"], awaiting="style")
-            await self.ask_style(p)
+        elif not p.get("questioned"):
+            p = await project.bump(self.redis, p["id"], questioned=1, awaiting="questions")
+            await self.questions.start(p["chat_id"], "video", p["language"], p["idea"], ref=p["id"],
+                                       has_photo=bool(p.get("first_frame")), photo=p.get("photo", ""),
+                                       scan=self.scans.get(p["id"]))
         else:
             await self.choose_length(p, p["want_seconds"])
+
+    async def questions_done(self, chat_id: int, s: dict, reply_to: Message) -> None:
+        """The questions are answered (or Enough): the style and the answers go into the plan."""
+        p = await project.get(self.redis, s["ref"])
+        if not p or p["status"] != "draft" or p["chat_id"] != chat_id:
+            return
+        details = interview.summary(s["answers"])
+        look = interview.look_change(s["answers"]) if p.get("first_frame") else ""
+        style = interview.style_of(s["answers"], "video")
+        if p.get("first_frame") and not style:
+            style = project.STYLES["photo"][0]  # skipped with a photo: keep its look
+        p = await project.bump(self.redis, p["id"], style=style, details=details, look_change=look, awaiting="")
+        log.info("Project %s answers: style %r, look %r, details:\n%s", p["id"], style, look, details)
+        await self.choose_length(p, p["want_seconds"])
 
     async def set_length(self, p: dict, seconds: int) -> None:
         p = await project.bump(self.redis, p["id"], want_seconds=seconds)
@@ -79,8 +115,6 @@ class ProjectBot:
                 await message.reply(t(p, "bad_length"))
             else:
                 await self.set_length(p, seconds)
-        elif awaiting.startswith("question:"):
-            await answer_question(self.bot, self.redis, p, int(awaiting.split(":")[1]), text)
         elif awaiting.startswith("frame:") and p["status"] == "storyboard_ready":
             i = int(awaiting.split(":")[1])
             await self.queue_frame(p, i, change=text)
@@ -160,23 +194,6 @@ class ProjectBot:
         action, pid = parts[0], parts[1] if len(parts) > 1 else ""
         numbers = [int(x) for x in parts[3:] if x.isdigit()]
         p = await project.get(self.redis, pid)
-        if action == "qa" and p and p["chat_id"] == callback.message.chat.id and len(numbers) == 2:
-            # questions stay answerable while the project's state changes (a part finishing, Stop…)
-            await callback.answer()
-            k, n = numbers
-            if k == int(p.get("qi") or 0) and k < len(p.get("questions") or []):
-                q = p["questions"][k]
-                chosen = q["options"][n] if n < len(q["options"]) else (t(p, "q_skip") if n == QA_SKIP
-                                                                         else t(p, "q_enough"))
-                try:
-                    await callback.message.edit_text(f"{callback.message.text}\n\n👉 {chosen}")
-                except TelegramBadRequest:
-                    pass
-                if n == QA_ENOUGH:
-                    await stop_questions(self.bot, self.redis, p)
-                else:
-                    await answer_question(self.bot, self.redis, p, k, None if n == QA_SKIP else chosen)
-            return
         if not p or len(parts) < 3 or str(p["ver"]) != parts[2] or p["chat_id"] != callback.message.chat.id:
             await callback.answer(t(p, "outdated") if p else "This button is outdated.", show_alert=True)
             return
@@ -200,6 +217,19 @@ class ProjectBot:
             except TelegramBadRequest:
                 pass
             await self.set_length(p, numbers[0])
+
+        elif action == "stock" and status == "draft" and p.get("awaiting") == "stock" and numbers:
+            choice = numbers[0]
+            label = t(p, "stock_ai") if choice >= len(p.get("stock") or []) else str(choice + 1)
+            p = await project.bump(self.redis, p["id"], awaiting="")  # the other buttons stop working
+            try:
+                await msg.edit_text(f"{msg.text}\n\n👉 {label}")
+            except TelegramBadRequest:
+                pass
+            status_msg = await self.bot.send_message(p["chat_id"], t(p, "making"))
+            await jobs.enqueue(self.redis, {"project": p["id"], "step": "stock", "chat_id": p["chat_id"],
+                                            "preset": p["preset"], "choice": choice,
+                                            "status_message_id": status_msg.message_id})
 
         elif action == "approve" and status == "storyboard_ready":
             p = await project.bump(self.redis, p["id"], run=True, status="generating", awaiting="")

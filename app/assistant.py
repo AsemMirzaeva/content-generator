@@ -575,39 +575,51 @@ stay still"}}],
  "hashtags": ["#..."]}}
 Exactly {count} shot(s). No text, letters or logos in the images."""
 
-QUESTIONS = 10
 CONTINUOUS = """
 
 IMPORTANT: the video is ONE continuous take. Shot 1 starts from the first frame; every later shot starts \
 exactly where the previous shot ended (same camera, same place, same subject), so each "motion" says what \
 happens NEXT, continuing smoothly from the end of the previous shot. No cuts, no jumps back. "edit" is not \
-used: write "" for every shot.
-Also add "questions": up to {questions} short questions in {language} for the user, asked one at a time while \
-the video is being made, whose answers make the LATER shots better and more detailed (what should happen next, \
-how fast, camera movement, mood, lighting or weather changes, small details of the subject's action, how it \
-should end). Each question has 2-4 short answer options in {language}. Don't ask what the description already \
-says. Format: "questions": [{{"q": "...", "options": ["...", "..."]}}]"""
+used: write "" for every shot. If the user said how the video ends, the LAST shot's motion must end exactly \
+that way. Keep the camera still unless the user asked for camera movement."""
 
-DETAIL_MOTION = """\
-One part of a continuous video is made by an image-to-video AI. It starts exactly where the previous part \
-ended.
-The video is about: {idea}
-The plan for this part: {motion}
-The previous part's motion: {previous}
-The user answered these questions while the video was being made:
-{answers}
-Rewrite this part's motion using the user's answers where they apply, still continuing smoothly from the \
-previous part. Keep it physically realistic, no cuts, one or two ENGLISH sentences. Never add a person or \
-animal the user didn't mention.
-Answer with JSON only: {{"motion": "..."}}"""
+STOCK = """
+
+Also add "stock": 2-6 ENGLISH words to search a stock photo site for a real photo that could be shot 1's first \
+frame: the main subject and the place, the time of day or weather if the user chose one. No style words, no \
+people or animals the user didn't mention. Example: "latte art cafe counter morning"."""
+
+INTERVIEW = """\
+A bot is about to make a {kind} for social media. Before it starts, it asks the user short questions, one at \
+a time, to make the result specific and detailed.
+The user's topic: {idea}
+{photo}Questions asked so far and the answers:
+{asked}
+The bot will also ask these standard questions, so don't ask about the same things:
+{upcoming}
+Write ONE new short question in {language} about THIS topic{about_photo}: a detail of the subject itself (its \
+look, clothes or materials, the objects around it, what exactly it does, the place). Don't repeat or rephrase \
+a question already asked. Give 2-4 short answer options in {language} (a few words each). Never suggest adding \
+a person or an animal the user didn't mention. If nothing useful is left to ask, answer {{"done": true}}.
+Answer with JSON only: {{"q": "...", "options": ["...", "..."]}}"""
 
 
-async def detail_motion(cfg: Config, idea: str, motion: str, previous: str, answers: list[dict[str, str]]) -> str:
-    """A part's planned motion, improved with the user's answers to the detail questions."""
-    listed = "\n".join(f"- {a['q']} -> {a['a']}" for a in answers[-QUESTIONS:])
-    raw = await ask_json(cfg, DETAIL_MOTION.format(idea=idea[:600], motion=motion[:500], previous=previous[:500],
-                                                   answers=listed))
-    return str(raw.get("motion") or "").strip() or motion
+async def interview_question(cfg: Config, kind: str, language: str, idea: str, photo: str,
+                             asked: list[dict[str, str]], upcoming: list[str]) -> dict[str, Any] | None:
+    """The AI's next question before a photo or video is made: {"q", "options"}, or None if it has nothing
+    useful left to ask. Raises if no AI answers."""
+    prompt = INTERVIEW.format(
+        kind="short video" if kind == "video" else "photo", idea=idea[:1000], language=language,
+        photo=f"The user's own photo shows: {photo[:1200]}\n" if photo else "",
+        about_photo=" and the user's photo" if photo else "",
+        asked="\n".join(f"- {a['q']} -> {a['a']}" for a in asked[-20:]) or "(none yet)",
+        upcoming="\n".join(f"- {q}" for q in upcoming) or "(none)")
+    raw = await ask_json(cfg, prompt)
+    question = str(raw.get("q") or "").strip()
+    if raw.get("done") or not question:
+        return None
+    options = [str(o).strip()[:60] for o in raw.get("options") or [] if str(o).strip()][:4]
+    return {"q": question[:300], "options": options}
 
 
 FIRST_FRAME = """
@@ -619,15 +631,16 @@ not in the photo unless the user asked for them."""
 
 
 async def storyboard(cfg: Config, idea: str, format_label: str, resolution: str, lengths: list[int],
-                     language: str, photo: str = "", style: str = "") -> dict[str, Any]:
-    """The shots of a storyboard video: {"look", "shots": [{"image", "motion"}], "caption"}. `photo`: what's in
-    the photo that is shot 1's frame, if there is one. Raises if no AI answers or the answer has no shots."""
+                     language: str, photo: str = "", style: str = "", stock: bool = False) -> dict[str, Any]:
+    """The shots of a storyboard video: {"look", "shots": [{"image", "motion"}], "caption", "stock"}. `photo`:
+    what's in the photo that is shot 1's frame, if there is one; `stock`: also ask for stock photo search words.
+    Raises if no AI answers or the answer has no shots."""
     ratio = resolution.partition(" ")[2].strip(" ()") or resolution
     prompt = STORYBOARD.format(format=format_label, shape=f"{ratio} frame", count=len(lengths),
                                lengths=" + ".join(str(s) for s in lengths), idea=idea[:1500], language=language,
                                style=style or "whatever fits the description best")
     prompt += FIRST_FRAME.format(photo=photo[:800]) if photo else ""
-    prompt += CONTINUOUS.format(language=language, questions=QUESTIONS)
+    prompt += CONTINUOUS + (STOCK if stock and not photo else "")
     for attempt in range(3):
         raw = await ask_json(cfg, prompt)
         added = _invented_beings(raw, f"{idea} {photo}")
@@ -650,17 +663,8 @@ async def storyboard(cfg: Config, idea: str, format_label: str, resolution: str,
         "shots": [{"image": str(s["image"]).strip(), "motion": str(s.get("motion") or "").strip(),
                    "edit": str(s.get("edit") or "").strip()} for s in shots[:len(lengths)]],
         "caption": caption + (f"\n\n{tags}" if caption and tags else ""),
-        "questions": _questions(raw.get("questions")),
+        "stock": str(raw.get("stock") or "").strip()[:100],
     }
-
-
-def _questions(raw: Any) -> list[dict[str, Any]]:
-    out = []
-    for q in raw if isinstance(raw, list) else []:
-        if isinstance(q, dict) and str(q.get("q") or "").strip():
-            options = [str(o).strip()[:40] for o in q.get("options") or [] if str(o).strip()][:4]
-            out.append({"q": str(q["q"]).strip()[:300], "options": options})
-    return out[:QUESTIONS]
 
 
 # Words for people and animals: a storyboard that uses one the user (and the photo's description) never did

@@ -16,8 +16,9 @@ from aiogram.utils.chat_action import ChatActionSender
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from redis.asyncio import Redis
 
-from app import assistant, conversation, image_gen, jobs, memory, menu, project
+from app import assistant, conversation, image_gen, interview, jobs, memory, menu, project
 from app.config import Config
+from app.interview import Interview
 from app.project_bot import ProjectBot
 from app.presets import (CHOICES, PLATFORM_BUTTONS, PRESETS, VIDEO_SIZES, nearest_size, resolution_of,
                          size_label)
@@ -131,7 +132,9 @@ def _idea(history: list[dict[str, str]]) -> str:
 
 def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
     router = Router()
-    videos = ProjectBot(bot, redis, cfg)  # storyboard videos: their buttons, and typed answers they wait for
+    questions = Interview(bot, redis, cfg)  # the questions before a photo or video is made
+    router.include_router(questions.router)
+    videos = ProjectBot(bot, redis, cfg, questions)  # storyboard videos: their buttons, and typed answers
     router.include_router(videos.router)
 
     def allowed(user_id: int | None) -> bool:
@@ -374,6 +377,7 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         await memory.clear_last(redis, chat_id)
         await conversation.stop_waiting_for_language(redis, chat_id)  # a typed message is no language name
         await project.clear_active(redis, chat_id)  # a video project keeps going; typing no longer goes to it
+        await questions.clear(chat_id)  # unanswered questions are dropped
 
     async def adopt_upload(chat_id: int) -> None:
         """The user sent a photo and then typed instead of tapping the buttons: the photo becomes the current
@@ -599,7 +603,38 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         history = await conversation.get_history(redis, chat_id)
         history.append({"role": "user", "text": choice})
         await conversation.save_history(redis, chat_id, history)
+        if step == "subject":  # the topic is set: the questions (built-in ones taking turns with the AI's)
+            await conversation.clear_wizard(redis, chat_id)
+            await questions.start(chat_id, "photo", language, choice.split(" ", 1)[-1])
+            return
         await ask_step(chat_id, language, {"step": state["step"] + 1, "video": state.get("video")})
+
+    async def subject_typed(chat_id: int, text: str) -> None:
+        """The user typed their own topic instead of tapping one: the questions start."""
+        language = await conversation.get_language(redis, chat_id)
+        label = menu.wizard(language)["subject"][0]
+        brief = [b for b in await conversation.get_brief(redis, chat_id) if b["key"] != "subject"]
+        brief.append({"key": "subject", "label": label, "value": text[:200]})
+        await conversation.save_brief(redis, chat_id, brief)
+        history = await conversation.get_history(redis, chat_id)
+        history.append({"role": "user", "text": text})
+        await conversation.save_history(redis, chat_id, history)
+        await conversation.clear_wizard(redis, chat_id)
+        await questions.start(chat_id, "photo", language, text)
+
+    async def photo_questions_done(chat_id: int, s: dict, reply_to: Message) -> None:
+        """The photo questions are answered (or Enough): the AI writes the photo from the topic and answers."""
+        style = interview.style_of(s["answers"], "photo")
+        details = interview.summary(s["answers"])
+        lines = ([f"- Style: {style}"] if style else []) + ([details] if details else [])
+        history = await conversation.get_history(redis, chat_id)
+        if lines:
+            history.append({"role": "user", "text": "My answers to the questions:\n" + "\n".join(lines)})
+            await conversation.save_history(redis, chat_id, history)  # handle() then adds the Create message
+        language = await conversation.get_language(redis, chat_id)
+        await handle(chat_id, menu.wizard(language)["create"], reply_to)
+
+    questions.handlers["photo"] = photo_questions_done
 
     @router.message(F.photo | F.document)
     async def photo_uploaded(message: Message) -> None:
@@ -684,9 +719,11 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
         # The photo, cropped from the center to the chosen size; it becomes the "last post", so edits and
         # videos work as usual.
         path = await asyncio.to_thread(image_gen.prepare_upload, cfg, raw, resolution, preset.key)
+        scan = asyncio.create_task(scanned(chat_id, raw, path)) if video else None
         post = {"id": path.stem, "idea": "the user's own photo", "preset": preset.key, "image_prompt": "",
                 "caption": "", "image_path": str(path), "uploaded": True, "resolution": resolution, "fresh": True,
-                "description": await scanned(chat_id, raw, path),
+                # a video starts asking at once: the scan finishes while the user answers the questions
+                "description": "" if video else await scanned(chat_id, raw, path),
                 "brief": [{"key": "format", "label": menu.text(language, "format"), "value": preset.label}]}
         await conversation.reset(redis, chat_id)
 
@@ -715,8 +752,18 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
             await bot.send_message(chat_id, question)
             await conversation.save_history(redis, chat_id, [{"role": "model", "text": question, "action": "chat"}])
         else:  # video: a storyboard project whose first frame is this photo
-            await videos.start(chat_id, language, preset.key, resolution, first_frame=str(path),
-                               photo=post["description"])
+            await videos.start(chat_id, language, preset.key, resolution, first_frame=str(path), scan=scan)
+
+            async def describe_post() -> None:  # the post (for edits later) gets the description when ready
+                try:
+                    description = await scan
+                except Exception:
+                    return
+                last = await memory.get_last(redis, chat_id)
+                if description and last and last.get("id") == post["id"]:
+                    await memory.save_last(redis, chat_id, {**last, "description": description})
+
+            asyncio.create_task(describe_post())
 
     @router.callback_query(F.data.startswith(HISTORY))
     async def history_open(callback: CallbackQuery) -> None:
@@ -790,7 +837,13 @@ def build_router(bot: Bot, redis: Redis, cfg: Config) -> Router:
             log.info("Chat %s chose the language %r", message.chat.id, language)
             await welcome(message.chat.id, language, message)
             return
+        if await questions.on_text(message):  # the answer to an open question
+            return
         if await videos.on_text(message):  # a video project was waiting for this (description, length, a change)
+            return
+        wizard = await conversation.get_wizard(redis, message.chat.id)
+        if wizard and wizard.get("step") == 0 and not wizard.get("video"):  # their own topic for a photo
+            await subject_typed(message.chat.id, message.text.strip())
             return
         # Typing takes over from the button questions: the AI answers, and old buttons stop working.
         await conversation.clear_wizard(redis, message.chat.id)

@@ -19,7 +19,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo
 from redis.asyncio import Redis
 
-from app import assistant, comfy, image_gen, jobs, project, video_gen
+from app import assistant, comfy, image_gen, jobs, project, stock, video_gen
 from app.config import Config
 from app.presets import PRESETS
 from app.project import t
@@ -216,11 +216,17 @@ async def _draw(cfg: Config, p: dict[str, Any], i: int, prompt: str, change: str
 
 
 async def _first_frame(cfg: Config, p: dict[str, Any], prompt: str) -> Path:
-    """Shot 1: the user's photo (redrawn in the chosen style, unless they chose "like my photo"), else a new picture."""
+    """Shot 1: the user's photo or a picked Pexels photo (redrawn in the chosen style, unless it's "like my photo"
+    or, for a real stock photo, "realistic"), else a new picture."""
     given = Path(p.get("first_frame") or "")
     if p.get("first_frame") and given.exists():
-        if p.get("style") and p["style"] != project.STYLES["photo"][0]:
-            return await _draw(cfg, p, 0, prompt, RESTYLE.format(style=p["style"]), given, keep="")
+        keep = [project.STYLES["photo"][0]] + ([project.STYLES["real"][0]] if p.get("stock_pick") else [])
+        restyle = p.get("style") and p["style"] not in keep
+        if restyle or p.get("look_change"):  # the chosen style and/or time of day, weather, colours
+            change = " ".join(x for x in (p.get("look_change", ""), RESTYLE.format(style=p["style"]) if restyle
+                                          else "Keep the same subject, its pose, the place and the composition.")
+                              if x)
+            return await _draw(cfg, p, 0, prompt, change, given, keep="")
         dest = project.next_name(cfg, p["id"], "keyframe", 0, ".png")
         await asyncio.to_thread(image_gen._fit_png, given, dest, p["resolution"].split(" ")[0])
         return dest
@@ -257,17 +263,28 @@ def numbered(path: Path, n: int) -> Path:
 
 
 async def plan(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
-    """The AI plans the parts' motions (one continuous take) and the detail questions; the base picture is
-    the user's photo (or, without one, a picture drawn from the description, shown to nobody first). Then the
-    first part goes in the video line at once, and the questions start while it is made."""
+    """The AI plans the parts' motions (one continuous take) from the description and the answers to the
+    questions. The base picture is the user's photo (changed to the chosen look, if any); without one, real
+    Pexels photos are offered to pick from (if PEXELS_API_KEY is set), else a picture is drawn from the
+    description. Then the first part goes in the video line."""
     p = await project.get(redis, job["project"])
     if not p or p["status"] != "draft":
         return
     await _status(bot, job, t(p, "planning"))
     preset = PRESETS[p["preset"]]
+    if p.get("first_frame") and not p.get("photo") and Path(p["first_frame"]).exists():
+        try:  # the background scan didn't finish (or the bot restarted): look at the photo now
+            p["photo"] = await assistant.describe_photo(cfg, Path(p["first_frame"]))
+            await project.save(redis, p["id"], photo=p["photo"])
+        except Exception as exc:
+            log.warning("Couldn't describe the photo of project %s: %r", p["id"], exc)
+    idea = p["idea"] + (f"\n\nThe user's answers to the questions (follow them):\n{p['details']}"
+                        if p.get("details") else "")
+    offer = bool(cfg.pexels_api_key and not p.get("first_frame"))
     try:
-        board = await assistant.storyboard(cfg, p["idea"], preset.label, p["resolution"], p["lengths"],
-                                           p["language"] or "English", p.get("photo", ""), p.get("style", ""))
+        board = await assistant.storyboard(cfg, idea, preset.label, p["resolution"], p["lengths"],
+                                           p["language"] or "English", p.get("photo", ""), p.get("style", ""),
+                                           stock=offer)
     except Exception as exc:
         log.warning("Couldn't plan the video: %r", exc)
         await project.bump(redis, p["id"], awaiting="describe")
@@ -277,9 +294,22 @@ async def plan(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
     look = board["look"]
     shots = [{"image": f"{s['image']}. {look}".strip(". "), "motion": s["motion"], "edit": "",
               "keyframes": [], "current": 0} for s in board["shots"]]
-    await project.save(redis, p["id"], look=look)
-    p["look"] = look
+    await project.save(redis, p["id"], look=look, shots=shots, caption=board["caption"])
+    p = await project.get(redis, p["id"])
+    if offer:
+        photos = await asyncio.to_thread(stock.search, cfg, board["stock"] or board["shots"][0]["image"],
+                                         p["resolution"])
+        if photos and await offer_stock(bot, redis, cfg, p, photos):
+            await _delete(bot, p["chat_id"], job["status_message_id"])
+            return
+    await begin(bot, redis, cfg, p, job["status_message_id"])
+
+
+async def begin(bot: Bot, redis: Redis, cfg: Config, p: dict[str, Any], status_message_id: int) -> None:
+    """The planned project gets its base picture, and part 1 goes in the video line."""
+    job = {"chat_id": p["chat_id"], "status_message_id": status_message_id}
     await _status(bot, job, t(p, "making"))
+    shots = p["shots"]
     try:
         base = await _first_frame(cfg, p, shots[0]["image"])
     except Exception as exc:
@@ -288,67 +318,58 @@ async def plan(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
         await _status(bot, job, t(p, "no_plan"))
         return
     shots[0]["keyframes"] = [str(base)]
-    await project.save(redis, p["id"], shots=shots, caption=board["caption"], questions=board["questions"],
-                       answers=[], qi=0, started=0)
-    await _delete(bot, p["chat_id"], job["status_message_id"])
+    await project.save(redis, p["id"], shots=shots, started=0)
+    await _delete(bot, p["chat_id"], status_message_id)
     p = await project.bump(redis, p["id"], run=True, status="generating", awaiting="")
     sent = await bot.send_message(p["chat_id"], caption(p), reply_markup=keyboard(p))
     await project.save(redis, p["id"], control_id=sent.message_id)
     await jobs.enqueue(redis, clip_job(p, 0))
-    p = await project.get(redis, p["id"])
-    if len(p["lengths"]) > 1 and p.get("questions"):
-        await bot.send_message(p["chat_id"], t(p, "q_intro"))
-        await ask_next_question(bot, redis, p)
 
 
-# ---- detail questions (asked one at a time while the video is made; answers shape the later parts) -------
+# ---- real start pictures (Pexels) --------------------------------------------------------------------------
 
-QA_SKIP, QA_ENOUGH = 98, 99
-
-
-def _shapeable(p: dict[str, Any]) -> bool:
-    """Is there a part not started yet, which answers can still change?"""
-    return int(p.get("started") or 0) < len(p["lengths"]) - 1 and p["status"] in ("generating", "paused")
+STOCK_AI = 99  # the "draw it with AI" button
 
 
-async def ask_next_question(bot: Bot, redis: Redis, p: dict[str, Any]) -> None:
-    """Send question number qi, or, when there are none left (or no part left to shape), stop asking."""
-    questions, k = p.get("questions") or [], int(p.get("qi") or 0)
-    if k >= len(questions) or not _shapeable(p):
-        if k < len(questions):
-            await project.save(redis, p["id"], qi=len(questions))
-        if str(p.get("awaiting", "")).startswith("question:"):
-            await project.save(redis, p["id"], awaiting="")
-        if p.get("answers"):
-            await bot.send_message(p["chat_id"], t(p, "q_thanks"))
-        return
-    q = questions[k]
-    rows = [[InlineKeyboardButton(text=o, callback_data=data(p, "qa", k, n))] for n, o in enumerate(q["options"])]
-    rows.append([InlineKeyboardButton(text=t(p, "q_skip"), callback_data=data(p, "qa", k, QA_SKIP)),
-                 InlineKeyboardButton(text=t(p, "q_enough"), callback_data=data(p, "qa", k, QA_ENOUGH))])
-    await bot.send_message(p["chat_id"], t(p, "q", n=k + 1, total=len(questions), question=q["q"]),
+async def offer_stock(bot: Bot, redis: Redis, cfg: Config, p: dict[str, Any], photos: list[dict]) -> bool:
+    """Show the found photos (numbered, as an album) with a button per photo and one to let the AI draw.
+    False if they couldn't be shown (then the AI draws)."""
+    folder = project.folder(cfg, p["id"])
+    media = []
+    try:
+        for n, ph in enumerate(photos, 1):
+            path = await asyncio.to_thread(stock.download, ph["preview"], folder / f"stock{n}.jpg")
+            media.append(InputMediaPhoto(media=FSInputFile(await asyncio.to_thread(numbered, path, n))))
+        await bot.send_media_group(p["chat_id"], media)
+    except Exception as exc:
+        log.warning("Couldn't show the Pexels photos of project %s: %r", p["id"], exc)
+        return False
+    p = await project.bump(redis, p["id"], stock=photos, awaiting="stock")
+    credits = "\n".join(f"{n} · {ph['photographer'] or 'Pexels'}" for n, ph in enumerate(photos, 1))
+    buttons = [InlineKeyboardButton(text=str(n), callback_data=data(p, "stock", n - 1))
+               for n in range(1, len(photos) + 1)]
+    rows = [buttons, [_button(p, "stock_ai", "stock", STOCK_AI)]]
+    await bot.send_message(p["chat_id"], t(p, "stock_pick") + "\n\n" + t(p, "stock_credit") + "\n" + credits,
                            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-    if not p.get("awaiting") or str(p.get("awaiting")).startswith("question:"):  # don't take over a clip edit
-        await project.save(redis, p["id"], awaiting=f"question:{k}")
+    return True
 
 
-async def answer_question(bot: Bot, redis: Redis, p: dict[str, Any], k: int, answer: str | None) -> None:
-    """An answer (None = skipped) to question k; then the next question."""
-    questions = p.get("questions") or []
-    if k != int(p.get("qi") or 0) or k >= len(questions):
+async def start_from_stock(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
+    """The user picked a Pexels photo (or the AI): it becomes the start picture, then part 1 is made."""
+    p = await project.get(redis, job["project"])
+    if not p or p["status"] != "draft" or not p.get("shots"):
         return
-    answers = p.get("answers") or []
-    if answer:
-        answers.append({"q": questions[k]["q"], "a": answer[:300]})
-        log.info("Project %s question %s: %r -> %r", p["id"], k + 1, questions[k]["q"], answer)
-    await project.save(redis, p["id"], answers=answers, qi=k + 1, awaiting="")
-    await ask_next_question(bot, redis, await project.get(redis, p["id"]))
-
-
-async def stop_questions(bot: Bot, redis: Redis, p: dict[str, Any]) -> None:
-    await project.save(redis, p["id"], qi=len(p.get("questions") or []), awaiting="")
-    if p.get("answers"):
-        await bot.send_message(p["chat_id"], t(p, "q_thanks"))
+    choice, photos = job["choice"], p.get("stock") or []
+    if choice < len(photos):
+        dest = project.folder(cfg, p["id"]) / f"stock_full{choice + 1}.jpg"
+        try:
+            await asyncio.to_thread(stock.download, photos[choice]["full"], dest)
+            await project.save(redis, p["id"], first_frame=str(dest), stock_pick=photos[choice]["page"])
+            p = await project.get(redis, p["id"])
+            log.info("Project %s starts from Pexels photo %s", p["id"], photos[choice]["page"])
+        except Exception as exc:  # the AI draws instead
+            log.warning("Couldn't download the Pexels photo of project %s: %r", p["id"], exc)
+    await begin(bot, redis, cfg, p, job["status_message_id"])
 
 
 async def frame(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
@@ -430,13 +451,6 @@ async def make_clip(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
         motion = job.get("motion") or (project.clip(p, i) or {}).get("motion") or p["shots"][i]["motion"]
         if job.get("image_change"):  # everything comes from the base photo, so a look change goes in the motion
             motion = f"{motion} {job['image_change']}"
-        if job["mode"] == "gen" and i > 0 and p.get("answers"):
-            try:
-                previous = (project.clip(p, i - 1) or {}).get("motion") or p["shots"][i - 1]["motion"]
-                motion = await assistant.detail_motion(cfg, p.get("idea", ""), motion, previous, p["answers"])
-                log.info("Project %s part %s motion with the answers: %s", p["id"], i + 1, motion)
-            except Exception as exc:
-                log.warning("Couldn't use the answers for part %s: %r", i + 1, exc)
         dest = project.next_name(cfg, p["id"], "clip", i, ".mp4")
         stop = threading.Event()
 
@@ -529,5 +543,7 @@ async def process(bot: Bot, redis: Redis, cfg: Config, job: dict) -> None:
         await plan(bot, redis, cfg, job)
     elif step == "frame":
         await frame(bot, redis, cfg, job)
+    elif step == "stock":
+        await start_from_stock(bot, redis, cfg, job)
     elif step == "clip":
         await make_clip(bot, redis, cfg, job)
